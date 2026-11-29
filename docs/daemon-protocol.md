@@ -614,7 +614,7 @@ clients need nothing engine-specific. `options`:
 | `resume_at` | Claude Code: resume the conversation as it was at this assistant message uuid |
 | `effort`, `ultracode`, `fast`, `thinking` | Claude Code: start with this thinking effort, ultracode on, fast mode on, thinking summaries shown (`false` hides them). A restart (full access, gateway switch) keeps the session's own |
 | `tool_provider` | Claude Code / Codex off the gateway: the custom provider (`tool_providers`) to run on, by id; `""` the tool's own configuration. Left out: a new session takes the tool's selected provider, a reopened one the provider it last ran on. See "Custom providers" |
-| `agent` | ACP: a built-in agent by id (`opencode`, `omp`, `pi`; see `acp_presets`). The daemon finds and starts it, so any client (a phone too) may name it. Excludes `command` and `args` |
+| `agent` | ACP: a built-in agent by id (`opencode`, `omp`, `pi`, `agy`; see `acp_presets`). The daemon finds and starts it, so any client (a phone too) may name it. Excludes `command` and `args` |
 | `lynshen_gateway` | Claude Code / Codex / OpenCode / oh-my-pi / Pi: `true` runs this session through the LynShen gateway on the user's LynShen login; `false` on the session's custom provider (Claude Code / Codex, see `tool_provider`) or the provider in the user's own config. The endpoint and key go to this process only (Claude: `--settings` file; Codex: `-c` overrides and an env var; OpenCode: `OPENCODE_CONFIG_CONTENT` and an env var), never to the user's config files. Omitted on `session_open`: as the session last ran |
 | `command`, `args` | ACP: the agent's command line (an agent the desktop registered; local clients only) |
 | `fork` | ACP, `session_create` only: a conversation of the agent's (its own session id) to copy into the new session with `session/fork`; the original stays as it is |
@@ -782,9 +782,11 @@ written.
 | `opencode` | `opencode acp` | 1.x (2.x is another program: refused, `npm i -g opencode-ai@1`) | OpenCode agents, switched live (above) | a `lynshen` provider in `OPENCODE_CONFIG_CONTENT` |
 | `omp` | `omp acp --approval-mode <always-ask\|write\|yolo>` | any | a launch flag: another mode restarts the agent on the same conversation (`approval_mode_pending` while a turn runs) | `~/.lynshen/daemon/acp/omp/models.yml`: providers `lynshen` (Responses) and `lynshen-claude` (Anthropic Messages) on the local gateway, the key in `LYNSHEN_GATEWAY_TOKEN`; its sessions stay in `~/.omp/agent/sessions` |
 | `pi` | `npx -y pi-acp@0.0.34` with `PI_ACP_PI_COMMAND=<pi>` | ≥ 0.81.0 | none: Pi never asks, so it runs in 全自动 only (another mode is refused with an error; a phone needs the `full_auto` scope to start it) | `~/.lynshen/daemon/acp/pi/{models.json,settings.json}`, same provider; its sessions stay in `~/.pi/agent/sessions` |
+| `agy` | `agy acp` (Antigravity CLI), `--dangerously-skip-permissions` in 全自动 | ≥ 1.5.1 | a launch flag: 谨慎 and 自动编辑 both launch it asking (it has no edits-only mode over ACP, so 自动编辑 is answered as `read-only`); 全自动 restarts it without prompts | none: it runs on the user's own Google sign-in and models (`gateway: false`). Google allows `agy acp` only in sessions a person drives |
 
 A built-in agent that is missing or of a version it does not run on fails
-the start with an error naming what to install. Each has a TUI (`session_tui`):
+the start with an error naming what to install (Antigravity's Windows
+installer on Windows). Each but Antigravity has a TUI (`session_tui`, `tui`):
 OpenCode's `--session <id> --agent <the mode's agent>`, oh-my-pi's
 `--approval-mode <mode> --resume <id>`, Pi's `--session <id>`, on the same
 gateway setup as the session. A registered OpenCode has the same TUI; other

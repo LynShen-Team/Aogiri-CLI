@@ -11,6 +11,12 @@
 //!   (`--approval-mode`), so a mode change restarts it on its conversation.
 //! - Pi, behind the community adapter pi-acp (from npx, pinned): it never
 //!   asks before running a tool, so it runs in 全自动 only.
+//! - Antigravity CLI (`agy acp`, Google's): on the user's own Google sign-in
+//!   and models, never the LynShen gateway. It asks before running commands
+//!   or editing files unless launched with `--dangerously-skip-permissions`
+//!   (全自动), so 谨慎 and 自动编辑 both launch it asking. Google's terms
+//!   allow `agy acp` only in sessions a person drives, which is all a
+//!   built-in agent runs in (no dispatcher or schedule starts one).
 
 use super::{find_program, home, Options};
 use lynshen_agent_core::ModelConfig;
@@ -45,6 +51,10 @@ pub struct Preset {
     /// It can run on the LynShen gateway.
     pub gateway: bool,
     pub install: &'static str,
+    /// The install command on Windows, when it is another one.
+    install_windows: Option<&'static str>,
+    /// The daemon can run its own TUI on a session's conversation.
+    tui: bool,
 }
 
 pub const PRESETS: &[Preset] = &[
@@ -58,6 +68,8 @@ pub const PRESETS: &[Preset] = &[
         approvals: true,
         gateway: true,
         install: "npm i -g opencode-ai@1",
+        install_windows: None,
+        tui: true,
     },
     Preset {
         id: "omp",
@@ -69,6 +81,8 @@ pub const PRESETS: &[Preset] = &[
         approvals: true,
         gateway: true,
         install: "bun install -g @oh-my-pi/pi-coding-agent",
+        install_windows: None,
+        tui: true,
     },
     Preset {
         id: "pi",
@@ -80,11 +94,52 @@ pub const PRESETS: &[Preset] = &[
         approvals: false,
         gateway: true,
         install: "npm install -g @earendil-works/pi-coding-agent",
+        install_windows: None,
+        tui: true,
+    },
+    Preset {
+        id: "agy",
+        name: "Antigravity",
+        program: "agy",
+        // The Windows installer's folder (`~/.local/bin` is searched anyway).
+        extra: &["AppData/Local/agy/bin/agy"],
+        // `agy acp` gives ACP clients every model of the account from 1.5.1.
+        min_version: Some("1.5.1"),
+        below_version: None,
+        approvals: true,
+        gateway: false,
+        install: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+        install_windows: Some("irm https://antigravity.google/cli/install.ps1 | iex"),
+        tui: false,
     },
 ];
 
 pub fn find(id: &str) -> Option<&'static Preset> {
     PRESETS.iter().find(|preset| preset.id == id)
+}
+
+impl Preset {
+    /// The command that installs it on this computer.
+    pub fn install(&self) -> &'static str {
+        self.install_on(cfg!(windows))
+    }
+
+    /// The mode a client's approval mode launches it in: Antigravity has no
+    /// 自动编辑 of its own over ACP, so it asks as in 谨慎 (and the session
+    /// says so).
+    pub fn mode(&self, name: Option<&str>) -> Mode {
+        match Mode::of(name) {
+            Mode::Edits if self.id == "agy" => Mode::Ask,
+            mode => mode,
+        }
+    }
+
+    fn install_on(&self, windows: bool) -> &'static str {
+        match self.install_windows {
+            Some(command) if windows => command,
+            _ => self.install,
+        }
+    }
 }
 
 /// What a client's approval mode (LynShen or desktop names) launches.
@@ -210,13 +265,15 @@ fn unsupported(preset: &Preset, version: &str) -> Option<String> {
     if let Some(min) = preset.min_version.filter(|min| older(version, min)) {
         return Some(format!(
             "{} {version} is too old (needs {min} or later): {}",
-            preset.name, preset.install
+            preset.name,
+            preset.install()
         ));
     }
     if let Some(below) = preset.below_version.filter(|below| !older(version, below)) {
         return Some(format!(
             "{} {version} is not supported (needs a version before {below}): {}",
-            preset.name, preset.install
+            preset.name,
+            preset.install()
         ));
     }
     None
@@ -246,8 +303,8 @@ fn status(preset: &Preset) -> Value {
         "below_version": preset.below_version,
         "approvals": preset.approvals,
         "gateway": preset.gateway,
-        "install": preset.install,
-        "tui": true,
+        "install": preset.install(),
+        "tui": preset.tui,
     })
 }
 
@@ -268,7 +325,7 @@ pub fn presets_json() -> Value {
 /// an error when it is missing or its version is not one it runs on.
 fn installed(preset: &Preset) -> Result<(PathBuf, PathBuf, OsString), String> {
     let (launcher, program) = locate(preset)
-        .ok_or_else(|| format!("{} is not installed: {}", preset.name, preset.install))?;
+        .ok_or_else(|| format!("{} is not installed: {}", preset.name, preset.install()))?;
     let path = search_path(&[launcher.as_path(), program.as_path()]);
     if let Some(reason) = version(&program, &path).and_then(|v| unsupported(preset, &v)) {
         return Err(reason);
@@ -286,7 +343,7 @@ pub fn command(preset: &Preset, options: &Options) -> Result<Command, String> {
         preset,
         &launcher,
         &program,
-        Mode::of(options.approval_mode.as_deref()),
+        preset.mode(options.approval_mode.as_deref()),
     );
     command.env("PATH", path);
     Ok(command)
@@ -295,6 +352,9 @@ pub fn command(preset: &Preset, options: &Options) -> Result<Command, String> {
 /// The preset's own TUI resuming `conversation` (the ACP session id, which
 /// is the TUI's too) in `options.approval_mode`.
 pub fn tui(preset: &Preset, options: &Options, conversation: &str) -> Result<Command, String> {
+    if !preset.tui {
+        return Err(format!("{} has no TUI here", preset.name));
+    }
     if let Some(reason) = refuses_mode(preset, options.approval_mode.as_deref()) {
         return Err(reason);
     }
@@ -318,6 +378,12 @@ fn launch(preset: &Preset, launcher: &Path, program: &Path, mode: Mode) -> Comma
         }
         "omp" => {
             command.args(["acp", "--approval-mode", omp_mode(mode)]);
+        }
+        "agy" => {
+            command.arg("acp");
+            if mode == Mode::All {
+                command.arg("--dangerously-skip-permissions");
+            }
         }
         _ => {
             command
@@ -643,12 +709,51 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_runs_agy_acp_asking_unless_full_auto_and_off_the_gateway() {
+        let agy = find("agy").unwrap();
+        let bin = Path::new("/bin/agy");
+        assert_eq!(agy.mode(Some("read-only")), Mode::Ask);
+        // No 自动编辑 of its own over ACP: it asks.
+        assert_eq!(agy.mode(Some("auto-edit")), Mode::Ask);
+        assert_eq!(agy.mode(Some("full-access")), Mode::All);
+        assert_eq!(find("omp").unwrap().mode(Some("auto-edit")), Mode::Edits);
+        for (name, expected) in [
+            (Some("read-only"), vec!["acp"]),
+            (Some("auto-edit"), vec!["acp"]),
+            (
+                Some("full-auto"),
+                vec!["acp", "--dangerously-skip-permissions"],
+            ),
+        ] {
+            let command = launch(agy, bin, bin, agy.mode(name));
+            assert_eq!(command.get_program(), "/bin/agy");
+            assert_eq!(args(&command), expected, "{name:?}");
+        }
+        assert!(agy.approvals);
+        assert!(refuses_mode(agy, None).is_none());
+        // The user's own Google models: no LynShen gateway, no TUI here.
+        assert!(!agy.gateway);
+        assert!(tui(agy, &Options::default(), "c-1")
+            .unwrap_err()
+            .contains("no TUI"));
+        assert!(unsupported(agy, "1.5.0").is_some());
+        assert!(unsupported(agy, "1.5.1").is_none());
+        assert_eq!(parse_version("agy 1.6.2\n").as_deref(), Some("1.6.2"));
+        assert!(agy.install_on(false).contains("install.sh"));
+        assert!(agy.install_on(true).contains("install.ps1"));
+        assert_eq!(
+            find("pi").unwrap().install_on(true),
+            find("pi").unwrap().install
+        );
+    }
+
+    #[test]
     fn every_preset_entry_says_whether_it_can_start() {
         let presets = presets_json();
         let entries = presets["presets"].as_array().unwrap();
         assert_eq!(entries.len(), PRESETS.len());
         for entry in entries {
-            assert_eq!(entry["tui"], true);
+            assert_eq!(entry["tui"], entry["id"] != "agy");
             assert!(matches!(
                 entry["status"].as_str(),
                 Some("ready" | "missing" | "unsupported")

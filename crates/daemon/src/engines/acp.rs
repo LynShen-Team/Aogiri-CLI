@@ -497,7 +497,10 @@ impl Acp {
             model: options.model.clone(),
             effort: options.effort.clone().filter(|e| !e.is_empty()),
             preset,
-            launched: Mode::of(options.approval_mode.as_deref()),
+            launched: preset.map_or_else(
+                || Mode::of(options.approval_mode.as_deref()),
+                |preset| preset.mode(options.approval_mode.as_deref()),
+            ),
             agent: Value::Null,
             auths: Vec::new(),
             authenticated: false,
@@ -1888,7 +1891,10 @@ impl Adapter for Acp {
     fn restart_for(&self, op: &Value) -> Option<Options> {
         let switch = op["op"] == "set_approval_mode"
             && self.launch_modes()
-            && Mode::of(op["mode"].as_str()) != self.launched;
+            && self.preset.map_or_else(
+                || Mode::of(op["mode"].as_str()),
+                |p| p.mode(op["mode"].as_str()),
+            ) != self.launched;
         switch.then(|| Options {
             approval_mode: op["mode"].as_str().map(str::to_string),
             ..Options::default()
@@ -3511,6 +3517,33 @@ mod tests {
             .restart_for(&json!({ "op": "set_approval_mode", "mode": "full-access" }))
             .is_none());
         assert_eq!(oc.approval_mode().as_deref(), Some("plan"));
+    }
+
+    #[test]
+    fn antigravity_restarts_only_into_and_out_of_full_auto() {
+        let mut agy = Acp::new(
+            Path::new("/p"),
+            &Options {
+                agent: Some("agy".into()),
+                approval_mode: Some("auto-edit".into()),
+                ..Options::default()
+            },
+        );
+        // It has no 自动编辑 of its own: it runs asking, and says so.
+        assert_eq!(agy.approval_mode().as_deref(), Some("read-only"));
+        assert!(!agy.has_gateway());
+        for mode in ["read-only", "auto-edit"] {
+            let op = json!({ "op": "set_approval_mode", "mode": mode });
+            assert!(agy.restart_for(&op).is_none(), "{mode}");
+            assert_eq!(
+                agy.encode(&op).unwrap().events,
+                [json!({ "type": "approval_mode", "mode": "read-only" })]
+            );
+        }
+        let restart = agy
+            .restart_for(&json!({ "op": "set_approval_mode", "mode": "full-access" }))
+            .unwrap();
+        assert_eq!(restart.approval_mode.as_deref(), Some("full-access"));
     }
 
     #[test]
