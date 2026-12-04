@@ -747,6 +747,10 @@ struct Process {
     ran: String,
     /// Its last stdout lines that were not JSON (`NOISE_KEPT`).
     noise: Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
+    /// When it started, and how many JSON lines it wrote: how far it got
+    /// before an exit that said nothing.
+    started: Instant,
+    frames: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// `command`'s program and arguments as one line, quoted where they hold
@@ -772,6 +776,8 @@ impl Process {
         let ran = command_line(&command);
         let noise: Arc<std::sync::Mutex<std::collections::VecDeque<String>>> = Arc::default();
         let kept = noise.clone();
+        let frames: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+        let counted = frames.clone();
         command
             .current_dir(cwd)
             .stdin(Stdio::piped())
@@ -810,6 +816,7 @@ impl Process {
                 // Anything that is not a JSON object is engine noise, kept
                 // only to explain an exit.
                 if let Ok(frame @ Value::Object(_)) = serde_json::from_str::<Value>(&line) {
+                    counted.fetch_add(1, Ordering::Relaxed);
                     if lines_tx.send(Ok(Line::Frame(frame))).is_err() {
                         return;
                     }
@@ -835,6 +842,8 @@ impl Process {
             lines,
             ran,
             noise,
+            started: Instant::now(),
+            frames,
         })
     }
 
@@ -890,6 +899,9 @@ impl Process {
     fn exit_reason(&mut self) -> String {
         match self.child.wait() {
             Ok(status) => match status.code() {
+                Some(code) if code as u32 == process_group::ENDED_EXIT_CODE => {
+                    "ended by the daemon".to_string()
+                }
                 Some(code) => format!("exit code {code}"),
                 None => "killed by a signal".to_string(),
             },
@@ -1364,13 +1376,23 @@ impl Session<'_> {
     /// keeps all of it.
     fn exit_message(&self, head: &str, process: &Process, current: &Options) -> String {
         let noise = process.noise();
+        let ran_for = process.started.elapsed().as_secs_f32();
+        let frames = process.frames.load(Ordering::Relaxed);
+        // Windows: how many processes ran (1: the program alone, as a
+        // `.cmd` whose cmd.exe never started node).
+        let group = process
+            .group
+            .as_ref()
+            .and_then(ProcessGroup::processes)
+            .map(|n| format!(", {n} processes in its group"))
+            .unwrap_or_default();
         let resume = current
             .resume
             .as_deref()
             .or(current.fork_from.as_deref())
             .unwrap_or("-");
         eprintln!(
-            "lynshen daemon: {head}; ran: {} (in {}); resume: {resume}; stderr: {:?}; stdout: {:?}",
+            "lynshen daemon: {head} after {ran_for:.1}s and {frames} protocol lines{group}; ran: {} (in {}); resume: {resume}; stderr: {:?}; stdout: {:?}",
             process.ran,
             self.cwd.display(),
             self.stderr,
@@ -1383,7 +1405,7 @@ impl Session<'_> {
             return format!("{head}\n{}", noise.join("\n"));
         }
         let mut message = format!(
-            "{head} without saying why.\nRan: {}\nIn: {}",
+            "{head} without saying why, {ran_for:.1}s after it started, having written {frames} protocol lines{group}.\nRan: {}\nIn: {}",
             process.ran,
             self.cwd.display()
         );
@@ -2215,6 +2237,43 @@ pub fn log_level(line: &str) -> Option<&str> {
     (stamped && matches!(level, "ERROR" | "WARN" | "INFO" | "DEBUG" | "TRACE")).then_some(level)
 }
 
+/// What an npm `.cmd` shim runs: node (the one beside it, else on PATH)
+/// with the script it starts. Started so, cmd.exe is not in between (its
+/// quoting, its console, its exit code). None when `program` is no npm
+/// shim, or its node or script cannot be found.
+pub fn npm_shim(program: &Path) -> Option<(PathBuf, PathBuf)> {
+    let ext = program.extension()?.to_str()?.to_ascii_lowercase();
+    if ext != "cmd" {
+        return None;
+    }
+    let text = std::fs::read_to_string(program).ok()?;
+    let dir = program.parent()?;
+    let script = dir.join(shim_script(&text)?);
+    if !script.is_file() {
+        return None;
+    }
+    let beside = dir.join("node.exe");
+    let node = if beside.is_file() {
+        beside
+    } else {
+        Some(find_program("node", &[])).filter(|node| node.is_file())?
+    };
+    Some((node, script))
+}
+
+/// The script an npm shim starts: its `"%dp0%\…\x.js"`.
+fn shim_script(text: &str) -> Option<PathBuf> {
+    const DP0: &str = "\"%dp0%\\";
+    text.match_indices(DP0).find_map(|(at, _)| {
+        let rest = &text[at + DP0.len()..];
+        let relative = &rest[..rest.find('"')?];
+        relative
+            .to_ascii_lowercase()
+            .ends_with(".js")
+            .then(|| relative.split('\\').collect())
+    })
+}
+
 /// The engine binary: `env_override`, else `find_program`.
 pub fn resolve(name: &str, env_override: &str, extra: &[PathBuf]) -> PathBuf {
     match std::env::var_os(env_override).filter(|path| !path.is_empty()) {
@@ -2330,6 +2389,43 @@ pub fn new_uuid() -> Result<String, String> {
 /// Full access, in any of the names clients and engines use.
 fn full_access(mode: &str) -> bool {
     matches!(mode, "full-access" | "full-auto" | "bypassPermissions")
+}
+
+#[cfg(test)]
+mod shim_tests {
+    use super::*;
+
+    /// npm's shim for `@openai/codex` (npm 10/11).
+    const CODEX_CMD: &str = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  SET \"_prog=node\"\r\n  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n";
+
+    #[test]
+    fn an_npm_shim_runs_its_script_with_node() {
+        let script: PathBuf = ["node_modules", "@openai", "codex", "bin", "codex.js"]
+            .iter()
+            .collect();
+        assert_eq!(shim_script(CODEX_CMD), Some(script.clone()));
+        assert_eq!(
+            shim_script("@echo off\r\nC:\\tools\\codex.exe %*\r\n"),
+            None
+        );
+
+        let dir = std::env::temp_dir().join(format!("lynshen-npm-shim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(script.parent().unwrap())).unwrap();
+        let shim = dir.join("codex.cmd");
+        std::fs::write(&shim, CODEX_CMD).unwrap();
+        // The script missing: the shim itself runs.
+        assert_eq!(npm_shim(&shim), None);
+        std::fs::write(dir.join(&script), "").unwrap();
+        std::fs::write(dir.join("node.exe"), "").unwrap();
+        assert_eq!(
+            npm_shim(&shim),
+            Some((dir.join("node.exe"), dir.join(&script)))
+        );
+        // Not a shim.
+        assert_eq!(npm_shim(&dir.join("node.exe")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

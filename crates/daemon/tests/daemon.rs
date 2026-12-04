@@ -3276,6 +3276,7 @@ fn a_codex_that_stops_at_once_says_why() {
     // Nothing said: what ran, and where.
     let (script, said) = start(&mut desktop, "exit 1");
     assert!(said.contains("without saying why"), "{said}");
+    assert!(said.contains("having written 0 protocol lines"), "{said}");
     assert!(
         said.contains(&format!("{} app-server", script.display())),
         "{said}"
