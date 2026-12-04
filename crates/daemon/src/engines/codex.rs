@@ -40,7 +40,16 @@ pub fn command(options: &Options) -> Command {
         Some(bin) => PathBuf::from(bin),
         None => resolve("codex", "CODEX_BIN", &[]),
     };
-    let mut command = Command::new(program);
+    // Windows: npm's codex.cmd runs as node and its script, not through
+    // cmd.exe.
+    let mut command = match super::npm_shim(&program).filter(|_| cfg!(windows)) {
+        Some((node, script)) => {
+            let mut command = Command::new(node);
+            command.arg(script);
+            command
+        }
+        None => Command::new(program),
+    };
     command.arg("app-server");
     command
 }

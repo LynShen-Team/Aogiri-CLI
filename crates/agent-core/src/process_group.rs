@@ -55,6 +55,20 @@ impl ProcessGroup {
         }
     }
 
+    /// How many processes have run in the group (Windows; None elsewhere or
+    /// when the system does not say): 1 is the child alone, more what it
+    /// started. Explains an engine that stopped without a word.
+    pub fn processes(&self) -> Option<u32> {
+        #[cfg(windows)]
+        {
+            windows::processes(&self.job)
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
     /// Ends the processes the child started and left running. `now`: at once
     /// (Unix SIGKILL), else asking them to stop (SIGTERM). Windows ends them
     /// at once either way.
@@ -80,9 +94,10 @@ mod windows {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::process::Child;
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
+        JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+        TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
 
     /// A job holding `child`, whose processes end when the job's last
@@ -112,6 +127,21 @@ mod windows {
         let joined = set != 0
             && unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } != 0;
         joined.then_some(job)
+    }
+
+    pub(super) fn processes(job: &OwnedHandle) -> Option<u32> {
+        let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        // SAFETY: the job handle is open and the struct is the size given.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectBasicAccountingInformation,
+                (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        (ok != 0).then_some(info.TotalProcesses)
     }
 
     pub(super) fn terminate(job: &OwnedHandle) {
