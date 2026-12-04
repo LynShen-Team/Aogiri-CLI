@@ -747,6 +747,10 @@ struct Process {
     ran: String,
     /// Its last stdout lines that were not JSON (`NOISE_KEPT`).
     noise: Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
+    /// When it started, and how many JSON lines it wrote: how far it got
+    /// before an exit that said nothing.
+    started: Instant,
+    frames: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// `command`'s program and arguments as one line, quoted where they hold
@@ -772,6 +776,8 @@ impl Process {
         let ran = command_line(&command);
         let noise: Arc<std::sync::Mutex<std::collections::VecDeque<String>>> = Arc::default();
         let kept = noise.clone();
+        let frames: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+        let counted = frames.clone();
         command
             .current_dir(cwd)
             .stdin(Stdio::piped())
@@ -810,6 +816,7 @@ impl Process {
                 // Anything that is not a JSON object is engine noise, kept
                 // only to explain an exit.
                 if let Ok(frame @ Value::Object(_)) = serde_json::from_str::<Value>(&line) {
+                    counted.fetch_add(1, Ordering::Relaxed);
                     if lines_tx.send(Ok(Line::Frame(frame))).is_err() {
                         return;
                     }
@@ -835,6 +842,8 @@ impl Process {
             lines,
             ran,
             noise,
+            started: Instant::now(),
+            frames,
         })
     }
 
@@ -890,6 +899,9 @@ impl Process {
     fn exit_reason(&mut self) -> String {
         match self.child.wait() {
             Ok(status) => match status.code() {
+                Some(code) if code as u32 == process_group::ENDED_EXIT_CODE => {
+                    "ended by the daemon".to_string()
+                }
                 Some(code) => format!("exit code {code}"),
                 None => "killed by a signal".to_string(),
             },
@@ -1364,13 +1376,15 @@ impl Session<'_> {
     /// keeps all of it.
     fn exit_message(&self, head: &str, process: &Process, current: &Options) -> String {
         let noise = process.noise();
+        let ran_for = process.started.elapsed().as_secs_f32();
+        let frames = process.frames.load(Ordering::Relaxed);
         let resume = current
             .resume
             .as_deref()
             .or(current.fork_from.as_deref())
             .unwrap_or("-");
         eprintln!(
-            "lynshen daemon: {head}; ran: {} (in {}); resume: {resume}; stderr: {:?}; stdout: {:?}",
+            "lynshen daemon: {head} after {ran_for:.1}s and {frames} protocol lines; ran: {} (in {}); resume: {resume}; stderr: {:?}; stdout: {:?}",
             process.ran,
             self.cwd.display(),
             self.stderr,
@@ -1383,7 +1397,7 @@ impl Session<'_> {
             return format!("{head}\n{}", noise.join("\n"));
         }
         let mut message = format!(
-            "{head} without saying why.\nRan: {}\nIn: {}",
+            "{head} without saying why, {ran_for:.1}s after it started, having written {frames} protocol lines.\nRan: {}\nIn: {}",
             process.ran,
             self.cwd.display()
         );

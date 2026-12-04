@@ -22,6 +22,10 @@ pub fn prepare(command: &mut Command) {
     let _ = command;
 }
 
+/// The exit code of a process ended with its group on Windows: not 1, so
+/// an engine the daemon ended is never mistaken for one that failed.
+pub const ENDED_EXIT_CODE: u32 = 0x4C53_0001;
+
 /// A child and everything it starts.
 pub struct ProcessGroup {
     #[cfg(unix)]
@@ -112,7 +116,7 @@ mod windows {
 
     pub(super) fn terminate(job: &OwnedHandle) {
         // SAFETY: the job handle is open.
-        unsafe { TerminateJobObject(job.as_raw_handle(), 1) };
+        unsafe { TerminateJobObject(job.as_raw_handle(), super::ENDED_EXIT_CODE) };
     }
 }
 
