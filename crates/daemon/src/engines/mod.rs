@@ -31,6 +31,12 @@ use std::{
 
 /// How long a retired engine gets to exit on its own after its stdin closes.
 const EXIT_GRACE: Duration = Duration::from_millis(1500);
+/// How long an exited engine's last stderr lines may still take to arrive
+/// (its stdout can close first): they say why it stopped.
+const STDERR_DRAIN: Duration = Duration::from_millis(500);
+/// The engine's last stdout lines that were not JSON, kept to explain an
+/// exit that said nothing on stderr.
+const NOISE_KEPT: usize = 8;
 const POLL: Duration = Duration::from_millis(20);
 /// How long an engine may take to open its conversation.
 const START_TIMEOUT: Duration = Duration::from_secs(60);
@@ -737,11 +743,35 @@ struct Process {
     group: Option<ProcessGroup>,
     stdin: Option<Sender<String>>,
     lines: Receiver<Result<Line, String>>,
+    /// The command line it runs (no environment: it may hold keys).
+    ran: String,
+    /// Its last stdout lines that were not JSON (`NOISE_KEPT`).
+    noise: Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
+}
+
+/// `command`'s program and arguments as one line, quoted where they hold
+/// spaces: what to run by hand to see why an engine stops.
+fn command_line(command: &Command) -> String {
+    std::iter::once(command.get_program())
+        .chain(command.get_args())
+        .map(|part| {
+            let part = part.to_string_lossy();
+            if part.is_empty() || part.contains(char::is_whitespace) {
+                format!("\"{part}\"")
+            } else {
+                part.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 impl Process {
     fn spawn(mut command: Command, cwd: &Path) -> Result<Self, String> {
         let program = command.get_program().to_string_lossy().to_string();
+        let ran = command_line(&command);
+        let noise: Arc<std::sync::Mutex<std::collections::VecDeque<String>>> = Arc::default();
+        let kept = noise.clone();
         command
             .current_dir(cwd)
             .stdin(Stdio::piped())
@@ -777,10 +807,22 @@ impl Process {
         });
         thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                // Anything that is not a JSON object is engine noise.
+                // Anything that is not a JSON object is engine noise, kept
+                // only to explain an exit.
                 if let Ok(frame @ Value::Object(_)) = serde_json::from_str::<Value>(&line) {
                     if lines_tx.send(Ok(Line::Frame(frame))).is_err() {
                         return;
+                    }
+                } else {
+                    let line = strip_ansi(&line);
+                    let line = line.trim();
+                    if !line.is_empty() {
+                        if let Ok(mut kept) = kept.lock() {
+                            if kept.len() == NOISE_KEPT {
+                                kept.pop_front();
+                            }
+                            kept.push_back(line.to_string());
+                        }
                     }
                 }
             }
@@ -791,7 +833,16 @@ impl Process {
             group,
             stdin: Some(stdin),
             lines,
+            ran,
+            noise,
         })
+    }
+
+    fn noise(&self) -> Vec<String> {
+        self.noise
+            .lock()
+            .map(|kept| kept.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     fn write(&self, frames: Vec<String>) {
@@ -1295,6 +1346,53 @@ impl Session<'_> {
         format!("{head}\n{}", tail.join("\n"))
     }
 
+    /// The stderr lines an exited engine wrote that are still on their way.
+    fn drain_stderr(&mut self, process: &Process) {
+        let deadline = Instant::now() + STDERR_DRAIN;
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            match process.lines.recv_timeout(left) {
+                Ok(Ok(Line::Stderr(text))) => self.note_stderr(&text),
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    }
+
+    /// Why the engine stopped: `head` with its last stderr lines, else its
+    /// last stdout lines that were not JSON, else, as it said nothing, what
+    /// it ran (to run by hand), where, and what it resumed. The daemon log
+    /// keeps all of it.
+    fn exit_message(&self, head: &str, process: &Process, current: &Options) -> String {
+        let noise = process.noise();
+        let resume = current
+            .resume
+            .as_deref()
+            .or(current.fork_from.as_deref())
+            .unwrap_or("-");
+        eprintln!(
+            "lynshen daemon: {head}; ran: {} (in {}); resume: {resume}; stderr: {:?}; stdout: {:?}",
+            process.ran,
+            self.cwd.display(),
+            self.stderr,
+            noise,
+        );
+        if !self.stderr.is_empty() {
+            return self.stopped_message(head);
+        }
+        if !noise.is_empty() {
+            return format!("{head}\n{}", noise.join("\n"));
+        }
+        let mut message = format!(
+            "{head} without saying why.\nRan: {}\nIn: {}",
+            process.ran,
+            self.cwd.display()
+        );
+        if resume != "-" {
+            message.push_str(&format!("\nResuming: {resume}"));
+        }
+        message
+    }
+
     fn run(&mut self, mut process: Process, options: Options, ops: Receiver<Value>) {
         let mut adapter = adapter(self.kind, &self.cwd, &options);
         process.write(adapter.start());
@@ -1389,10 +1487,16 @@ impl Session<'_> {
                     }
                     Ok(Err(_)) | Err(RecvTimeoutError::Disconnected) => {
                         let reason = process.exit_reason();
+                        // Its stdout may close before the stderr that says
+                        // why has been read.
+                        self.drain_stderr(&process);
                         // What it started does not outlive it.
                         process.end_group(false);
-                        let message = self
-                            .stopped_message(&format!("{} stopped ({reason})", self.kind.name()));
+                        let message = self.exit_message(
+                            &format!("{} stopped ({reason})", self.kind.name()),
+                            &process,
+                            &current,
+                        );
                         self.publish(vec![json!({ "type": "error", "message": message })]);
                         return;
                     }

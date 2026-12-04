@@ -3231,6 +3231,58 @@ fn fake_codex() -> PathBuf {
     log
 }
 
+/// A Codex that stops before it opens a conversation says why: its stderr
+/// even when its stdout closed first, else its stdout, else what was run and
+/// where, to run by hand (ticket: exit code 1 with nothing said, on Windows).
+#[test]
+fn a_codex_that_stops_at_once_says_why() {
+    let _guard = setup();
+    let daemon = start_daemon();
+    let dir = temp_dir("daemon-codex-dies");
+    fs::create_dir_all(&dir).unwrap();
+    let mut desktop = Client::connect(&daemon);
+    let start = |desktop: &mut Client, body: &str| {
+        let script = dir.join(format!("codex-{}.sh", body.len()));
+        fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::process::Command::new("chmod")
+            .arg("+x")
+            .arg(&script)
+            .status()
+            .unwrap();
+        std::env::set_var("CODEX_BIN", &script);
+        let failed = request(
+            desktop,
+            json!({ "op": "session_create", "cwd": dir, "engine": "codex" }),
+        );
+        std::env::remove_var("CODEX_BIN");
+        (
+            script,
+            failed["message"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{failed}"))
+                .to_string(),
+        )
+    };
+    // Stdout closes, then stderr says why: that is not lost.
+    let (_, said) = start(
+        &mut desktop,
+        "exec 1>&-; sleep 0.3; echo 'config.toml: bad provider' >&2; exit 1",
+    );
+    assert!(said.contains("codex stopped (exit code 1)"), "{said}");
+    assert!(said.contains("config.toml: bad provider"), "{said}");
+    // Only stdout said something.
+    let (_, said) = start(&mut desktop, "echo 'Error: not a JSON line'; exit 1");
+    assert!(said.contains("Error: not a JSON line"), "{said}");
+    // Nothing said: what ran, and where.
+    let (script, said) = start(&mut desktop, "exit 1");
+    assert!(said.contains("without saying why"), "{said}");
+    assert!(
+        said.contains(&format!("{} app-server", script.display())),
+        "{said}"
+    );
+    assert!(said.contains(&dir.display().to_string()), "{said}");
+}
+
 #[test]
 fn a_codex_session_is_named_by_its_thread_and_resumes_with_its_history() {
     let _guard = setup();
