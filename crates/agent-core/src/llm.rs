@@ -41,21 +41,106 @@ use std::{
 /// (the desktop's `monoize`, configured "chat") takes Claude over Messages
 /// too, at its `/v1/messages`: only there do the prompt-cache breakpoints
 /// reach the upstream, and some Claude pools cache nothing without them. Its
-/// other models keep the configured protocol.
+/// OpenAI models (GPT, the o-series, Codex) go over Responses, at its
+/// `/v1/responses`; its other models keep the configured protocol. A model
+/// whose Responses or Messages endpoint the gateway refused takes Chat
+/// Completions from then on (see `chat_fallback`).
 pub(crate) fn protocol_for(provider: &str, protocol: &str, model: &str) -> Protocol {
     protocol_in(omp::catalog(), provider, protocol, model)
 }
 
 fn protocol_in(catalog: &OmpCatalog, provider: &str, protocol: &str, model: &str) -> Protocol {
+    if chat_fallback::is_on(provider, model) {
+        return Protocol::OpenAiChatCompletions;
+    }
     if provider == "lynshen" {
         return Protocol::resolve("", model);
     }
-    if provider == "monoize" && llm_provider_kit::is_anthropic_model(model) {
-        return Protocol::AnthropicMessages;
+    if provider == "monoize" {
+        if llm_provider_kit::is_anthropic_model(model) {
+            return Protocol::AnthropicMessages;
+        }
+        if crate::providers::is_openai_model(model) {
+            return Protocol::OpenAiResponses;
+        }
     }
     catalog
         .protocol_for(provider, model)
         .unwrap_or_else(|| Protocol::resolve(protocol, model))
+}
+
+/// The gateway's last resort for a model: Chat Completions, once it refused
+/// the model's Responses or Messages endpoint. The gateway translates every
+/// endpoint to every upstream, so this is for a gateway (or a CDN in front of
+/// it) that does not: the endpoint missing (404/405/501 without the server's
+/// own error code) or refused by name (400 `provider_type_not_supported` and
+/// the like). An ordinary error (no such model, the balance, a rate limit)
+/// is never a reason. Process-wide, per provider and model.
+mod chat_fallback {
+    use serde_json::Value;
+    use std::{
+        collections::HashSet,
+        sync::{Mutex, OnceLock},
+    };
+
+    /// Error codes that refuse the endpoint or protocol, not the request.
+    const REFUSING_CODES: [&str; 6] = [
+        "provider_type_not_supported",
+        "unsupported_endpoint",
+        "endpoint_not_supported",
+        "unsupported_api_type",
+        "unsupported_protocol",
+        "invalid_endpoint",
+    ];
+
+    fn models() -> &'static Mutex<HashSet<(String, String)>> {
+        static MODELS: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
+        MODELS.get_or_init(|| Mutex::new(HashSet::new()))
+    }
+
+    pub(super) fn is_on(provider: &str, model: &str) -> bool {
+        crate::providers::is_gateway(provider)
+            && models()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&(provider.to_string(), model.to_string()))
+    }
+
+    pub(super) fn turn_on(provider: &str, model: &str) {
+        models()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((provider.to_string(), model.to_string()));
+    }
+
+    /// The error of a request (as the transport reports a refused one, "LLM
+    /// API returned HTTP <status>: <body>") refuses its endpoint.
+    pub(super) fn refuses_endpoint(error: &str) -> bool {
+        let Some(rest) = error.strip_prefix("LLM API returned HTTP ") else {
+            return false;
+        };
+        let (status, body) = rest.split_once(": ").unwrap_or((rest, ""));
+        let value = serde_json::from_str::<Value>(body.trim()).ok();
+        let error = value
+            .as_ref()
+            .map(|value| value.get("error").unwrap_or(value));
+        let code = error
+            .and_then(|error| error.get("code").or_else(|| error.get("type")))
+            .and_then(Value::as_str)
+            .map(str::to_ascii_lowercase);
+        let refusing = code
+            .as_deref()
+            .is_some_and(|code| REFUSING_CODES.contains(&code));
+        match status.trim() {
+            // A route the server does not have: no code of its own (a
+            // page, plain text, a bare `{"error":"Not Found"}`).
+            "404" | "405" | "501" => {
+                refusing || code.is_none() || code.as_deref() == Some("not_found")
+            }
+            "400" => refusing,
+            _ => false,
+        }
+    }
 }
 
 /// The provider a client sends to, as configured (`provider`, `protocol`,
@@ -870,7 +955,7 @@ impl OpenAiClient {
         };
         let provider_kind = connection.protocol(&config.model);
         let base_url = connection.base_url(&config.model);
-        let transport = TransportClient::new(TransportConfig {
+        let mut transport = TransportClient::new(TransportConfig {
             api_key: &api_key,
             prompt_cache_key: &config.prompt_cache_key,
             client_name: CLIENT_NAME,
@@ -880,6 +965,9 @@ impl OpenAiClient {
             model_headers: config.model_headers,
             headers: crate::device_id::gateway_headers(&config.provider),
         });
+        // The gateway's www and api: a request whose host does not answer
+        // goes to the other (other hosts are left alone).
+        transport.set_twin_hosts(crate::providers::gateway_twins());
         // Azure is the one provider whose endpoint the catalog cannot supply —
         // deployments live at a per-resource host — so fail with the reason
         // instead of sending a request to a relative URL.
@@ -1679,7 +1767,7 @@ impl OpenAiClient {
 
     fn summary_effort(&self) -> &str {
         let effort = self.reasoning_effort.as_str();
-        let lower = self.provider_kind != Protocol::AnthropicMessages
+        let lower = self.wire() != Protocol::AnthropicMessages
             && !matches!(effort, "" | "none")
             && self.reasoning_efforts.iter().any(|tier| tier == "low");
         if lower {
@@ -1700,7 +1788,8 @@ impl OpenAiClient {
             output_tokens = output_tokens.saturating_add(estimate_text_tokens(delta));
             emit_output_tokens(output_tokens)
         };
-        let summary = match self.provider_kind {
+        let wire = self.wire();
+        let summary = match wire {
             Protocol::OpenAiResponses
             | Protocol::OpenAiCodexResponses
             | Protocol::AzureOpenAiResponses => {
@@ -1711,21 +1800,20 @@ impl OpenAiClient {
                     user,
                     self.max_output_tokens,
                 );
-                let url = transport::endpoint(self.provider_kind, &self.base_url);
+                let url = transport::endpoint(wire, &self.base_url);
                 let response = self.transport.send_with_retry(
-                    self.provider_kind,
+                    wire,
                     &url,
                     &body,
                     self.read_timeout,
                     &mut |_| Ok(()),
                 )?;
-                self.transport
-                    .read_text(response, self.provider_kind, &mut |event| {
-                        if let WireEvent::Delta(delta) = event {
-                            record_delta(&delta)?;
-                        }
-                        Ok(())
-                    })?
+                self.transport.read_text(response, wire, &mut |event| {
+                    if let WireEvent::Delta(delta) = event {
+                        record_delta(&delta)?;
+                    }
+                    Ok(())
+                })?
             }
             Protocol::AnthropicMessages => {
                 let body = json!({
@@ -1790,9 +1878,19 @@ impl OpenAiClient {
         Ok(summary)
     }
 
+    /// The protocol this client's requests take: its model's, or Chat
+    /// Completions once the gateway refused that (see `chat_fallback`).
+    fn wire(&self) -> Protocol {
+        if chat_fallback::is_on(&self.connection.provider, &self.model) {
+            Protocol::OpenAiChatCompletions
+        } else {
+            self.provider_kind
+        }
+    }
+
     /// Where this client's turn requests go (see `stream_request`).
     fn request_url(&self) -> String {
-        match self.provider_kind {
+        match self.wire() {
             Protocol::AnthropicMessages => anthropic::messages_url(&self.base_url),
             Protocol::OpenAiChatCompletions => chat::completions_url(&self.base_url),
             kind => transport::endpoint(kind, &self.base_url),
@@ -1805,25 +1903,38 @@ impl OpenAiClient {
         &self,
         input: Vec<Value>,
         variant: RequestVariant<'_>,
-        emit: impl FnMut(StreamEvent) -> Result<(), String>,
+        mut emit: impl FnMut(StreamEvent) -> Result<(), String>,
     ) -> Result<Vec<Value>, String> {
         let input = if self.caps.images {
             input
         } else {
             without_images(input, &self.model)
         };
-        match self.provider_kind {
+        let wire = self.wire();
+        // On the gateway, Chat Completions is the last resort of a model
+        // whose own endpoint is refused: the request goes there again.
+        let fallback = crate::providers::is_gateway(&self.connection.provider)
+            && wire != Protocol::OpenAiChatCompletions;
+        let kept = fallback.then(|| input.clone());
+        let result = match wire {
             Protocol::OpenAiResponses
             | Protocol::OpenAiCodexResponses
             | Protocol::AzureOpenAiResponses => {
-                self.create_response_streaming(input, variant, emit)
+                self.create_response_streaming(input, variant, &mut emit)
             }
             Protocol::AnthropicMessages => {
-                self.create_anthropic_message_streaming(input, variant, emit)
+                self.create_anthropic_message_streaming(input, variant, &mut emit)
             }
             Protocol::OpenAiChatCompletions => {
-                self.create_chat_completion_streaming(input, variant, emit)
+                self.create_chat_completion_streaming(input, variant, &mut emit)
             }
+        };
+        match (result, kept) {
+            (Err(error), Some(input)) if chat_fallback::refuses_endpoint(&error) => {
+                chat_fallback::turn_on(&self.connection.provider, &self.model);
+                self.create_chat_completion_streaming(input, variant, &mut emit)
+            }
+            (result, _) => result,
         }
     }
 
@@ -6428,7 +6539,8 @@ mod tests {
     }
 
     #[test]
-    fn the_monoize_gateway_takes_claude_over_messages_and_the_rest_as_configured() {
+    fn the_monoize_gateway_takes_claude_over_messages_gpt_over_responses_and_the_rest_as_configured(
+    ) {
         let catalog = omp::catalog();
         for protocol in ["chat", "", "responses"] {
             assert_eq!(
@@ -6436,13 +6548,30 @@ mod tests {
                 Protocol::AnthropicMessages,
                 "{protocol}"
             );
+            for gpt in ["gpt-5.5", "gpt-6.1-sol", "o3-pro", "gpt-5.3-codex"] {
+                assert_eq!(
+                    protocol_in(catalog, "monoize", protocol, gpt),
+                    Protocol::OpenAiResponses,
+                    "{protocol} {gpt}"
+                );
+            }
         }
         assert_eq!(
             protocol_in(catalog, "monoize", "chat", "deepseek-v4.1-flash"),
             Protocol::OpenAiChatCompletions
         );
         assert_eq!(
-            protocol_in(catalog, "monoize", "chat", "gpt-5.5"),
+            protocol_in(catalog, "monoize", "chat", "glm-5.3"),
+            Protocol::OpenAiChatCompletions
+        );
+        // The CLI's own login: Claude over Messages, the rest over Responses.
+        assert_eq!(
+            protocol_in(catalog, "lynshen", "", "gpt-5.5"),
+            Protocol::OpenAiResponses
+        );
+        // Another endpoint configured for Chat Completions keeps it for GPT.
+        assert_eq!(
+            protocol_in(catalog, "my-proxy", "chat", "gpt-5.5"),
             Protocol::OpenAiChatCompletions
         );
         // Another endpoint configured for Chat Completions may not serve
@@ -6455,6 +6584,125 @@ mod tests {
             protocol_in(catalog, "lynshen", "chat", "claude-opus-5-5"),
             Protocol::AnthropicMessages
         );
+    }
+
+    #[test]
+    fn a_refused_endpoint_is_told_from_an_ordinary_error() {
+        let refuses = chat_fallback::refuses_endpoint;
+        assert!(refuses("LLM API returned HTTP 404: no route"));
+        assert!(refuses("LLM API returned HTTP 404: <html>Not Found</html>"));
+        assert!(refuses(
+            r#"LLM API returned HTTP 404: {"error":"Not Found"}"#
+        ));
+        assert!(refuses("LLM API returned HTTP 405: "));
+        assert!(refuses(
+            r#"LLM API returned HTTP 400: {"error":{"message":"model 'x' has no Responses provider","type":"invalid_request_error","param":null,"code":"provider_type_not_supported"}}"#
+        ));
+        assert!(refuses(
+            r#"LLM API returned HTTP 400: {"type":"error","error":{"type":"invalid_request_error","message":"x","code":"unsupported_endpoint"}}"#
+        ));
+        for ordinary in [
+            r#"LLM API returned HTTP 404: {"error":{"code":"model_not_found","message":"no such model"}}"#,
+            r#"LLM API returned HTTP 400: {"error":{"code":"unsupported_media","message":"x"}}"#,
+            r#"LLM API returned HTTP 400: {"error":{"code":"invalid_request","message":"x"}}"#,
+            r#"LLM API returned HTTP 401: {"error":{"code":"invalid_api_key"}}"#,
+            r#"LLM API returned HTTP 402: {"error":{"code":"insufficient_balance"}}"#,
+            r#"LLM API returned HTTP 409: {"error":{"code":"bound_channel_unavailable"}}"#,
+            r#"LLM API returned HTTP 429: {"error":{"code":"rate_limited"}}"#,
+            r#"LLM API returned HTTP 503: {"error":{"code":"no_healthy_upstream"}}"#,
+            "io error: connection reset",
+            "stream closed before response.completed",
+        ] {
+            assert!(!refuses(ordinary), "{ordinary}");
+        }
+    }
+
+    #[test]
+    fn gpt_on_the_monoize_gateway_falls_back_to_chat_completions_when_responses_is_refused() {
+        // This server has no Responses route: 404, plain text.
+        let (host, seen) = model_server("/gw/v1/chat/completions", "/gw/v1/messages");
+        let base_url = format!("http://{host}/gw/v1");
+        let gpt = monoize_client("gpt-fallback-test", &base_url);
+        assert_eq!(gpt.provider_kind, Protocol::OpenAiResponses);
+        assert_eq!(gpt.request_url(), format!("{base_url}/responses"));
+        let input =
+            vec![json!({ "role": "user", "content": [{ "type": "input_text", "text": "hi" }] })];
+        gpt.run_turn_events(input.clone(), &std::env::temp_dir(), |_| Ok(()))
+            .unwrap();
+        // From then on the model goes to Chat Completions at once, in this
+        // client and in new ones; other models keep theirs.
+        assert_eq!(gpt.request_url(), format!("{base_url}/chat/completions"));
+        gpt.run_turn_events(input, &std::env::temp_dir(), |_| Ok(()))
+            .unwrap();
+        let again = monoize_client("gpt-fallback-test", &base_url);
+        assert_eq!(again.provider_kind, Protocol::OpenAiChatCompletions);
+        assert_eq!(
+            protocol_in(omp::catalog(), "monoize", "chat", "gpt-5.5"),
+            Protocol::OpenAiResponses
+        );
+        let paths: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(path, _, _)| path.clone())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "/gw/v1/responses",
+                "/gw/v1/chat/completions",
+                "/gw/v1/chat/completions"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_ordinary_error_on_the_gateway_does_not_fall_back() {
+        // Every path answers 404 model_not_found: the error surfaces as is.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&hits);
+        thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                count.fetch_add(1, Ordering::SeqCst);
+                // The whole request first: answering while the client still
+                // writes resets the connection.
+                let (mut received, mut chunk) = (Vec::new(), [0_u8; 8192]);
+                while let Ok(read) = stream.read(&mut chunk) {
+                    if read == 0 {
+                        break;
+                    }
+                    received.extend_from_slice(&chunk[..read]);
+                    let text = String::from_utf8_lossy(&received).to_lowercase();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let length = text[..end]
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if received.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                let body = r#"{"error":{"code":"model_not_found","message":"no such model"}}"#;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let gpt = monoize_client("gpt-missing-test", &format!("http://{host}/v1"));
+        let input =
+            vec![json!({ "role": "user", "content": [{ "type": "input_text", "text": "hi" }] })];
+        let error = gpt
+            .run_turn_events(input, &std::env::temp_dir(), |_| Ok(()))
+            .unwrap_err();
+        assert!(error.contains("model_not_found"), "{error}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(gpt.request_url(), format!("http://{host}/v1/responses"));
     }
 
     /// A client of the Monoize gateway as the desktop configures it

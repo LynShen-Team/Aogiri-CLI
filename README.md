@@ -148,6 +148,10 @@ brew install lynshen-team/tap/lynshen
 
 每个模型还可以写 `display_name` 和 `reasoning`（`false` 时请求不带思考参数）。`reasoning_efforts` 可选 `none`、`low`、`medium`、`high`、`xhigh`、`max`、`ultra`；没有 `image` 时，发给模型的图片换成一行文字说明。字段说明见 [docs/serve-protocol.md](docs/serve-protocol.md)。
 
+LynShen 网关按模型选协议，不看 `protocol`：Claude 走 Anthropic Messages（`/v1/messages`）；`provider` 为 `monoize`（桌面端）时 GPT、o 系列和 Codex 走 Responses（`/v1/responses`），其他模型走 `protocol`（桌面端是 `chat`）；`provider` 为 `lynshen` 时 Claude 以外都走 Responses。网关不接受某个模型的 Responses 或 Messages 地址（地址不存在，或明确说不支持这个协议）时，这个模型改走 Chat Completions；没有这个模型、余额不足、限流等普通错误照常报出。
+
+`www.lynshen.org`（经 CDN）和 `api.lynshen.org`（直连服务器）互为备用节点：一个连不上、超时、断流，或返回 CDN 的 502/503/504/52x 错误页时，同一个请求马上改发到另一个，之后的请求也走它，30 分钟后再试原来的地址。网关自己返回的错误（4xx、JSON 格式的 5xx）不换节点。
+
 ## 远程访问
 
 远程访问默认关闭。手机通过以下方式连接电脑上的 daemon：
