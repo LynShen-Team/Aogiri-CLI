@@ -166,8 +166,8 @@ fn exchange_code(
     let url = format!("{}/v1/oauth/token", base_url);
     // ureq::Error is large; it is ureq's own type, passed through as is.
     #[allow(clippy::result_large_err)]
-    let response = send_with_retry(|| {
-        ureq::post(&url)
+    let response = send_with_retry(&url, |url| {
+        ureq::post(url)
             .timeout(REQUEST_TIMEOUT)
             .set("Content-Type", "application/json")
             .send_json(json!({
@@ -202,8 +202,8 @@ pub fn refresh(api_url: &str, refresh_token: &str) -> Result<Tokens, RefreshErro
     let url = format!("{}/v1/oauth/token", api_url);
     // ureq::Error is large; it is ureq's own type, passed through as is.
     #[allow(clippy::result_large_err)]
-    let response = send_with_retry(|| {
-        ureq::post(&url)
+    let response = send_with_retry(&url, |url| {
+        ureq::post(url)
             .timeout(REQUEST_TIMEOUT)
             .set("Content-Type", "application/json")
             .send_json(json!({
@@ -398,8 +398,8 @@ fn fetch_models(base_url: &str, access_token: &str) -> Result<Vec<OAuthModel>, S
     let url = format!("{}/v1/models", base_url);
     // ureq::Error is large; it is ureq's own type, passed through as is.
     #[allow(clippy::result_large_err)]
-    let value = json_response(send_with_retry(|| {
-        ureq::get(&url)
+    let value = json_response(send_with_retry(&url, |url| {
+        ureq::get(url)
             .timeout(REQUEST_TIMEOUT)
             .set("Authorization", &format!("Bearer {access_token}"))
             .call()
@@ -510,8 +510,8 @@ pub fn fetch_catalog_efforts(
     );
     // ureq::Error is large; it is ureq's own type, passed through as is.
     #[allow(clippy::result_large_err)]
-    let response = send_with_retry(|| {
-        ureq::get(&url)
+    let response = send_with_retry(&url, |url| {
+        ureq::get(url)
             .timeout(REQUEST_TIMEOUT)
             .set("Authorization", &format!("Bearer {access_token}"))
             .call()
@@ -583,30 +583,43 @@ fn read_u64_field(value: &Value, keys: &[&str]) -> Option<u64> {
 }
 
 /// Gateway errors name the service; the kit's helper reports the bare status.
-/// Sends a request, retrying failures that happen before the server sees it
-/// (DNS, connect, TLS setup). Proxies on flaky links drop these now and then,
-/// and a one-time authorization code or single-use refresh token must not be
-/// lost to one; a request that reached the server is never repeated.
+/// Sends a request to `url`, retrying failures that happen before the server
+/// sees it (DNS, connect, TLS setup). Proxies on flaky links drop these now
+/// and then, and a one-time authorization code or single-use refresh token
+/// must not be lost to one; a request that reached the server is never
+/// repeated. On the gateway, a host that still cannot be reached hands the
+/// request to its twin (www ↔ api, see `providers::GATEWAY_TWIN_HOSTS`),
+/// which the model requests then use too.
 #[allow(clippy::result_large_err)] // ureq::Error, passed through as is
 fn send_with_retry(
-    send: impl Fn() -> Result<ureq::Response, ureq::Error>,
+    url: &str,
+    send: impl Fn(&str) -> Result<ureq::Response, ureq::Error>,
 ) -> Result<ureq::Response, ureq::Error> {
+    let unreached = |response: &Result<ureq::Response, ureq::Error>| {
+        matches!(response, Err(ureq::Error::Transport(t)) if matches!(
+            t.kind(),
+            ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed
+        ))
+    };
+    let twins = crate::providers::gateway_twins();
+    let used = twins.route(url);
     let mut delay = Duration::from_millis(500);
     for _ in 0..3 {
-        match send() {
-            Err(ureq::Error::Transport(t))
-                if matches!(
-                    t.kind(),
-                    ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed
-                ) =>
-            {
-                thread::sleep(delay);
-                delay *= 2;
-            }
-            other => return other,
+        let response = send(&used);
+        if !unreached(&response) {
+            return response;
         }
+        thread::sleep(delay);
+        delay *= 2;
     }
-    send()
+    let response = send(&used);
+    if !unreached(&response) {
+        return response;
+    }
+    match twins.fail(url, &used) {
+        Some(twin) => send(&twin),
+        None => response,
+    }
 }
 
 fn json_response(response: Result<ureq::Response, ureq::Error>) -> Result<Value, String> {

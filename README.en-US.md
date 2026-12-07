@@ -146,6 +146,10 @@ On macOS (Seatbelt) and Linux (bubblewrap), shell commands run in a sandbox. The
 
 A model entry can also set `display_name` and `reasoning` (`false`: requests carry no reasoning settings). `reasoning_efforts` takes `none`, `low`, `medium`, `high`, `xhigh`, `max`, and `ultra`. Without `image`, images sent to the model are replaced by a one-line note. See [docs/serve-protocol.md](docs/serve-protocol.md) for the fields.
 
+The LynShen gateway picks the protocol by model, not by `protocol`: Claude goes over Anthropic Messages (`/v1/messages`); with `provider` `monoize` (the desktop's), GPT, the o-series and Codex go over Responses (`/v1/responses`) and the other models over `protocol` (`chat` on the desktop); with `provider` `lynshen`, everything but Claude goes over Responses. When the gateway does not take a model's Responses or Messages endpoint (the endpoint is missing, or it says the protocol is not supported), that model moves to Chat Completions; ordinary errors (no such model, balance, rate limits) are reported as they are.
+
+`www.lynshen.org` (through the CDN) and `api.lynshen.org` (the server itself) back each other up: when one cannot be reached, times out, drops the stream, or answers with a CDN 502/503/504/52x error page, the same request goes to the other at once, later requests follow, and the first one is tried again after 30 minutes. The gateway's own errors (4xx, 5xx in JSON) do not switch.
+
 ## Remote access
 
 Remote access is off by default. A phone reaches the daemon on your computer in one of these ways:
