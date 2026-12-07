@@ -6666,8 +6666,29 @@ mod tests {
         thread::spawn(move || {
             while let Ok((mut stream, _)) = listener.accept() {
                 count.fetch_add(1, Ordering::SeqCst);
-                let mut buffer = [0_u8; 65536];
-                let _ = stream.read(&mut buffer);
+                // The whole request first: answering while the client still
+                // writes resets the connection.
+                let (mut received, mut chunk) = (Vec::new(), [0_u8; 8192]);
+                loop {
+                    let Ok(read) = stream.read(&mut chunk) else {
+                        break;
+                    };
+                    if read == 0 {
+                        break;
+                    }
+                    received.extend_from_slice(&chunk[..read]);
+                    let text = String::from_utf8_lossy(&received).to_lowercase();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let length = text[..end]
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if received.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                }
                 let body = r#"{"error":{"code":"model_not_found","message":"no such model"}}"#;
                 let _ = write!(
                     stream,
