@@ -6669,10 +6669,7 @@ mod tests {
                 // The whole request first: answering while the client still
                 // writes resets the connection.
                 let (mut received, mut chunk) = (Vec::new(), [0_u8; 8192]);
-                loop {
-                    let Ok(read) = stream.read(&mut chunk) else {
-                        break;
-                    };
+                while let Ok(read) = stream.read(&mut chunk) {
                     if read == 0 {
                         break;
                     }
