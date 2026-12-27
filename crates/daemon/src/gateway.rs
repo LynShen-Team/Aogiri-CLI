@@ -197,14 +197,23 @@ fn live_groups(upstream: &Upstream) -> Option<Vec<Value>> {
         }
     }
     let url = format!("{}/v1/open/groups", upstream.api.trim_end_matches('/'));
-    let value: Value = agent()
-        .get(&url)
-        .set("Authorization", &format!("Bearer {}", upstream.token))
-        .timeout(Duration::from_secs(15))
-        .call()
-        .ok()?
-        .into_json()
-        .ok()?;
+    let value: Value = lynshen_agent_core::send_gateway_request(
+        &url,
+        lynshen_agent_core::RequestBody::Empty,
+        |target| {
+            let mut request = agent()
+                .get(target)
+                .set("Authorization", &format!("Bearer {}", upstream.token))
+                .timeout(Duration::from_secs(15));
+            if let Some(device) = lynshen_agent_core::device_id::header_value() {
+                request = request.set(lynshen_agent_core::device_id::HEADER, device);
+            }
+            request
+        },
+    )
+    .ok()?
+    .into_json()
+    .ok()?;
     let groups = value["groups"].as_array()?.clone();
     state().catalog = Some((Instant::now(), groups.clone()));
     Some(groups)
@@ -255,14 +264,23 @@ pub fn plan_quota_json() -> Result<Value, String> {
         "{}/api/desktop/oauth/plan",
         upstream.api.trim_end_matches('/')
     );
-    let reply: Value = agent()
-        .get(&url)
-        .set("Authorization", &format!("Bearer {}", upstream.token))
-        .timeout(Duration::from_secs(15))
-        .call()
-        .map_err(|error| error.to_string())?
-        .into_json()
-        .map_err(|error| error.to_string())?;
+    let reply: Value = lynshen_agent_core::send_gateway_request(
+        &url,
+        lynshen_agent_core::RequestBody::Empty,
+        |target| {
+            let mut request = agent()
+                .get(target)
+                .set("Authorization", &format!("Bearer {}", upstream.token))
+                .timeout(Duration::from_secs(15));
+            if let Some(device) = lynshen_agent_core::device_id::header_value() {
+                request = request.set(lynshen_agent_core::device_id::HEADER, device);
+            }
+            request
+        },
+    )
+    .map_err(|error| error.to_string())?
+    .into_json()
+    .map_err(|error| error.to_string())?;
     let value = plan_quota_from(&reply);
     *CACHE.lock().unwrap_or_else(|p| p.into_inner()) = Some((Instant::now(), value.clone()));
     Ok(value)
@@ -393,6 +411,26 @@ fn serve_with(
     catalog: impl Fn(&Upstream) -> Option<HashMap<String, HashSet<String>>>,
     defaults: impl Fn() -> BTreeMap<String, String>,
 ) -> Result<(), String> {
+    serve_with_twins(
+        stream,
+        head,
+        upstream,
+        catalog,
+        defaults,
+        &lynshen_agent_core::gateway_twins(),
+        lynshen_agent_core::device_id::header_value(),
+    )
+}
+
+fn serve_with_twins(
+    stream: TcpStream,
+    head: &str,
+    upstream: impl Fn() -> Result<Upstream, String>,
+    catalog: impl Fn(&Upstream) -> Option<HashMap<String, HashSet<String>>>,
+    defaults: impl Fn() -> BTreeMap<String, String>,
+    twins: &lynshen_agent_core::Twins,
+    device_header: Option<&str>,
+) -> Result<(), String> {
     let mut out = stream.try_clone().map_err(|error| error.to_string())?;
     let _ = out.set_nodelay(true);
     // Who is asking is in the head: refuse before reading a body.
@@ -478,40 +516,63 @@ fn serve_with(
         )
     };
 
-    let url = match &custom {
-        Some(_) => custom_url(&upstream.api, &request.target),
-        None => format!("{}{}", upstream.api.trim_end_matches('/'), request.target),
-    };
-    let mut call = match &custom {
-        Some(_) => custom_agent(&url).request(&request.method, &url),
-        None => agent().request(&request.method, &url),
-    }
-    .set("Accept-Encoding", "identity");
-    // An Anthropic-format provider takes its key as Claude Code's own client
-    // sends an API key; the others a bearer token.
-    call = match &custom {
-        Some(provider) if provider["format"] == "anthropic" => {
-            call.set("x-api-key", &upstream.token)
+    let turn = custom
+        .is_none()
+        .then(|| state().turns.get(&session).cloned())
+        .flatten();
+    let result = match &custom {
+        Some(provider) => {
+            let url = custom_url(&upstream.api, &request.target);
+            let mut call = custom_agent(&url)
+                .request(&request.method, &url)
+                .set("Accept-Encoding", "identity");
+            // An Anthropic-format provider takes its key as Claude Code's own
+            // client sends an API key; the others a bearer token.
+            call = if provider["format"] == "anthropic" {
+                call.set("x-api-key", &upstream.token)
+            } else {
+                call.set("Authorization", &format!("Bearer {}", upstream.token))
+            };
+            for (name, value) in &request.headers {
+                if !dropped_request_header(name) {
+                    call = call.set(name, value);
+                }
+            }
+            if request.body.is_empty() && request.method.eq_ignore_ascii_case("GET") {
+                call.call()
+            } else {
+                call.send_bytes(&request.body)
+            }
         }
-        _ => call.set("Authorization", &format!("Bearer {}", upstream.token)),
-    };
-    for (name, value) in &request.headers {
-        if !dropped_request_header(name) {
-            call = call.set(name, value);
+        None => {
+            let url = format!("{}{}", upstream.api.trim_end_matches('/'), request.target);
+            let body = if request.body.is_empty() && request.method.eq_ignore_ascii_case("GET") {
+                lynshen_agent_core::RequestBody::Empty
+            } else {
+                lynshen_agent_core::RequestBody::Bytes(&request.body)
+            };
+            lynshen_agent_core::send_with_twins(twins, &url, body, |target| {
+                let mut call = agent()
+                    .request(&request.method, target)
+                    .set("Accept-Encoding", "identity")
+                    .set("Authorization", &format!("Bearer {}", upstream.token));
+                for (name, value) in &request.headers {
+                    if !dropped_request_header(name) {
+                        call = call.set(name, value);
+                    }
+                }
+                if let Some(device) = device_header {
+                    call = call.set(lynshen_agent_core::device_id::HEADER, device);
+                }
+                if let Some(group) = &group {
+                    call = call.set("X-LynShen-Group", group);
+                }
+                if let Some(turn) = &turn {
+                    call = call.set("X-LynShen-Turn", turn);
+                }
+                call
+            })
         }
-    }
-    if custom.is_none() {
-        if let Some(group) = &group {
-            call = call.set("X-LynShen-Group", group);
-        }
-        if let Some(turn) = state().turns.get(&session).cloned() {
-            call = call.set("X-LynShen-Turn", &turn);
-        }
-    }
-    let result = if request.body.is_empty() && request.method.eq_ignore_ascii_case("GET") {
-        call.call()
-    } else {
-        call.send_bytes(&request.body)
     };
     let response = match result {
         Ok(response) | Err(ureq::Error::Status(_, response)) => response,
@@ -1118,5 +1179,79 @@ mod tests {
     fn chunked_request_bodies_are_read_whole() {
         let mut input = "4\r\nabcd\r\n3;x=1\r\nefg\r\n0\r\n\r\n".as_bytes();
         assert_eq!(read_chunked(&mut input).unwrap(), b"abcdefg");
+    }
+
+    #[test]
+    fn lynshen_proxy_injects_device_header_and_fails_over_to_twin() {
+        let key = issue("s-twin-device").unwrap();
+        // Primary answers with a CDN 502 HTML error page; twin streams 200 OK.
+        let cdn_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cdn_addr = cdn_listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let (mut stream, _) = cdn_listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut length = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; length];
+            let _ = reader.read_exact(&mut body);
+            let page = "<html>502 Bad Gateway</html>";
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                    page.len()
+                )
+                .as_bytes(),
+            );
+        });
+        let primary = format!("http://{cdn_addr}");
+        let (twin, upstream) = fake_upstream();
+        let twins = lynshen_agent_core::Twins::new(&[(&primary, &twin)]);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let head = crate::http::peek_head(&stream).unwrap();
+            serve_with_twins(
+                stream,
+                &head,
+                || {
+                    Ok(Upstream {
+                        api: primary.clone(),
+                        token: "real-token".into(),
+                    })
+                },
+                |_| None,
+                BTreeMap::new,
+                &twins,
+                Some("v1;hw=real-device;os=macos"),
+            )
+            .unwrap();
+        });
+        let body = r#"{"model":"claude-sonnet-4-5","stream":true}"#;
+        let request = format!(
+            "POST /gw/v1/messages HTTP/1.1\r\nHost: 127.0.0.1:7788\r\nAuthorization: Bearer {key}\r\nX-LynShen-Device: v1;hw=forged\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.write_all(request.as_bytes()).unwrap();
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).unwrap();
+        server.join().unwrap();
+
+        let received = upstream.join().unwrap().to_ascii_lowercase();
+        assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"), "{reply}");
+        assert!(reply.ends_with("data: one\n\ndata: two\n\n"), "{reply}");
+        assert!(received.contains("x-lynshen-device: v1;hw=real-device;os=macos"), "{received}");
+        assert!(!received.contains("forged"), "{received}");
+        revoke(&key);
     }
 }

@@ -50,16 +50,25 @@ impl std::fmt::Display for AccountError {
 fn call(method: &str, path: &str) -> Result<Value, AccountError> {
     let (base, key) =
         computer_key().ok_or_else(|| AccountError::Failed("not signed in".to_string()))?;
-    let mut request = ureq::AgentBuilder::new()
+    let url = format!("{}{path}", base.trim_end_matches('/'));
+    let agent = ureq::AgentBuilder::new()
         .timeout(TIMEOUT)
         .redirects(0)
-        .build()
-        .request(method, &format!("{}{path}", base.trim_end_matches('/')))
-        .set("Authorization", &format!("Bearer {key}"));
-    if let Some(device) = crate::device_id::header_value() {
-        request = request.set(crate::device_id::HEADER, device);
-    }
-    match request.call() {
+        .build();
+    let response = crate::providers::send_gateway_request(
+        &url,
+        crate::providers::RequestBody::Empty,
+        |target| {
+            let mut request = agent
+                .request(method, target)
+                .set("Authorization", &format!("Bearer {key}"));
+            if let Some(device) = crate::device_id::header_value() {
+                request = request.set(crate::device_id::HEADER, device);
+            }
+            request
+        },
+    );
+    match response {
         Ok(response) => response
             .into_json()
             .map_err(|error| AccountError::Failed(error.to_string())),

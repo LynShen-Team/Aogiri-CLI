@@ -16,26 +16,32 @@ const PHOTO_MAX_BYTES: usize = 3 * 1024 * 1024;
 /// The end of each log that goes along.
 const LOG_TAIL: u64 = 256 * 1024;
 
-/// `feedback_send`: `title`, `body`, `category` (`bug` | `feature`),
+/// `feedback_send`: `title`, `body`, `category` (`bug` | `feature` | `other`),
 /// `app_version`, `os`, `attachments` (`{name, type, data_url}`, images
 /// only), `with_logs`. Answers `{type: "feedback_sent", ticket_no}`.
 pub fn send(op: &Value) -> Result<Value, String> {
     let ticket = ticket(op)?;
     let (base, key) = lynshen_agent_core::desktop_gateway_key()?;
-    let mut request = ureq::AgentBuilder::new()
+    let url = format!("{}/api/desktop/feedback", base.trim_end_matches('/'));
+    let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(15))
         .timeout_read(Duration::from_secs(60))
         .redirects(0)
-        .build()
-        .post(&format!(
-            "{}/api/desktop/feedback",
-            base.trim_end_matches('/')
-        ))
-        .set("Authorization", &format!("Bearer {key}"));
-    if let Some(device) = lynshen_agent_core::device_id::header_value() {
-        request = request.set(lynshen_agent_core::device_id::HEADER, device);
-    }
-    let reply: Value = match request.send_json(ticket) {
+        .build();
+    let response = lynshen_agent_core::send_gateway_request(
+        &url,
+        lynshen_agent_core::RequestBody::Json(&ticket),
+        |target| {
+            let mut request = agent
+                .post(target)
+                .set("Authorization", &format!("Bearer {key}"));
+            if let Some(device) = lynshen_agent_core::device_id::header_value() {
+                request = request.set(lynshen_agent_core::device_id::HEADER, device);
+            }
+            request
+        },
+    );
+    let reply: Value = match response {
         Ok(response) => response.into_json().map_err(|error| error.to_string())?,
         Err(ureq::Error::Status(status, response)) => {
             let body: Value = response.into_json().unwrap_or_default();
@@ -58,11 +64,10 @@ fn ticket(op: &Value) -> Result<Value, String> {
     if title.is_empty() || body.is_empty() {
         return Err("a report needs a title and a description".to_string());
     }
-    let category = if op["category"] == "feature" {
-        "feature"
-    } else {
-        "bug"
-    };
+    let category = op["category"]
+        .as_str()
+        .filter(|category| matches!(*category, "bug" | "feature" | "other"))
+        .unwrap_or("bug");
     let mut attachments: Vec<Value> = op["attachments"]
         .as_array()
         .into_iter()
@@ -199,6 +204,19 @@ mod tests {
             ticket(&json!({ "title": "t", "body": "b", "category": "x" })).unwrap()["category"],
             "bug"
         );
+    }
+
+    #[test]
+    fn ticket_preserves_all_gateway_categories_including_other() {
+        for category in ["bug", "feature", "other"] {
+            let made = ticket(&json!({
+                "title": "hello",
+                "body": "details",
+                "category": category
+            }))
+            .unwrap();
+            assert_eq!(made["category"], category);
+        }
     }
 
     #[test]

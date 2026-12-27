@@ -164,20 +164,18 @@ fn exchange_code(
     device_name: &str,
 ) -> Result<Tokens, String> {
     let url = format!("{}/v1/oauth/token", base_url);
-    // ureq::Error is large; it is ureq's own type, passed through as is.
-    #[allow(clippy::result_large_err)]
-    let response = send_with_retry(&url, |url| {
+    let payload = json!({
+        "grant_type": "authorization_code",
+        "client_id": CLIENT_ID,
+        "code": code,
+        "redirect_uri": redirect_uri,
+        "code_verifier": verifier,
+        "device_name": device_name,
+    });
+    let response = send_with_retry(&url, crate::providers::RequestBody::Json(&payload), |url| {
         ureq::post(url)
             .timeout(REQUEST_TIMEOUT)
             .set("Content-Type", "application/json")
-            .send_json(json!({
-                "grant_type": "authorization_code",
-                "client_id": CLIENT_ID,
-                "code": code,
-                "redirect_uri": redirect_uri,
-                "code_verifier": verifier,
-                "device_name": device_name,
-            }))
     });
     parse_tokens(&json_response(response)?)
 }
@@ -200,17 +198,15 @@ pub fn refresh(api_url: &str, refresh_token: &str) -> Result<Tokens, RefreshErro
         ));
     }
     let url = format!("{}/v1/oauth/token", api_url);
-    // ureq::Error is large; it is ureq's own type, passed through as is.
-    #[allow(clippy::result_large_err)]
-    let response = send_with_retry(&url, |url| {
+    let payload = json!({
+        "grant_type": "refresh_token",
+        "client_id": CLIENT_ID,
+        "refresh_token": refresh_token,
+    });
+    let response = send_with_retry(&url, crate::providers::RequestBody::Json(&payload), |url| {
         ureq::post(url)
             .timeout(REQUEST_TIMEOUT)
             .set("Content-Type", "application/json")
-            .send_json(json!({
-                "grant_type": "refresh_token",
-                "client_id": CLIENT_ID,
-                "refresh_token": refresh_token,
-            }))
     });
     // 400 and 401 are the gateway refusing this refresh token; anything else
     // (a dropped connection, a 5xx while its database is slow) is worth
@@ -343,12 +339,16 @@ pub fn logout(api_url: &str, encrypt_secrets: bool) -> Result<(), String> {
 /// Revokes the device authorization a refresh token belongs to.
 pub fn revoke(api_url: &str, refresh_token: &str) -> Result<(), String> {
     let url = format!("{}/v1/oauth/revoke", api_url.trim().trim_end_matches('/'));
-    json_response(
-        ureq::post(&url)
-            .timeout(REVOKE_TIMEOUT)
-            .set("Content-Type", "application/json")
-            .send_json(json!({ "refresh_token": refresh_token })),
-    )
+    let payload = json!({ "refresh_token": refresh_token });
+    json_response(crate::providers::send_gateway_request(
+        &url,
+        crate::providers::RequestBody::Json(&payload),
+        |target| {
+            ureq::post(target)
+                .timeout(REVOKE_TIMEOUT)
+                .set("Content-Type", "application/json")
+        },
+    ))
     .map(|_| ())
 }
 
@@ -386,24 +386,28 @@ fn parse_tokens(value: &Value) -> Result<Tokens, String> {
 /// device access token. Used by the `/usage` command.
 pub fn get_json(api_url: &str, path: &str, access_token: &str) -> Result<Value, String> {
     let url = format!("{}{}", api_url.trim_end_matches('/'), path);
-    json_response(
-        ureq::get(&url)
-            .timeout(REQUEST_TIMEOUT)
-            .set("Authorization", &format!("Bearer {access_token}"))
-            .call(),
-    )
+    json_response(crate::providers::send_gateway_request(
+        &url,
+        crate::providers::RequestBody::Empty,
+        |target| {
+            ureq::get(target)
+                .timeout(REQUEST_TIMEOUT)
+                .set("Authorization", &format!("Bearer {access_token}"))
+        },
+    ))
 }
 
 fn fetch_models(base_url: &str, access_token: &str) -> Result<Vec<OAuthModel>, String> {
     let url = format!("{}/v1/models", base_url);
-    // ureq::Error is large; it is ureq's own type, passed through as is.
-    #[allow(clippy::result_large_err)]
-    let value = json_response(send_with_retry(&url, |url| {
-        ureq::get(url)
-            .timeout(REQUEST_TIMEOUT)
-            .set("Authorization", &format!("Bearer {access_token}"))
-            .call()
-    }))?;
+    let value = json_response(send_with_retry(
+        &url,
+        crate::providers::RequestBody::Empty,
+        |url| {
+            ureq::get(url)
+                .timeout(REQUEST_TIMEOUT)
+                .set("Authorization", &format!("Bearer {access_token}"))
+        },
+    ))?;
     Ok(parse_models_response(&value))
 }
 
@@ -508,13 +512,10 @@ pub fn fetch_catalog_efforts(
         "{}/api/desktop/models/catalog",
         api_url.trim().trim_end_matches('/')
     );
-    // ureq::Error is large; it is ureq's own type, passed through as is.
-    #[allow(clippy::result_large_err)]
-    let response = send_with_retry(&url, |url| {
+    let response = send_with_retry(&url, crate::providers::RequestBody::Empty, |url| {
         ureq::get(url)
             .timeout(REQUEST_TIMEOUT)
             .set("Authorization", &format!("Bearer {access_token}"))
-            .call()
     });
     if let Err(ureq::Error::Status(404, _)) = response {
         return Ok(HashMap::new());
@@ -583,43 +584,69 @@ fn read_u64_field(value: &Value, keys: &[&str]) -> Option<u64> {
 }
 
 /// Gateway errors name the service; the kit's helper reports the bare status.
-/// Sends a request to `url`, retrying failures that happen before the server
-/// sees it (DNS, connect, TLS setup). Proxies on flaky links drop these now
-/// and then, and a one-time authorization code or single-use refresh token
-/// must not be lost to one; a request that reached the server is never
-/// repeated. On the gateway, a host that still cannot be reached hands the
-/// request to its twin (www ↔ api, see `providers::GATEWAY_TWIN_HOSTS`),
-/// which the model requests then use too.
+/// Sends a request to `url`. On the LynShen gateway (`www ↔ api`), any host or
+/// CDN failure — DNS, connect, TLS/IO timeout (`Io`), or a non-JSON
+/// 502/503/504/52x/530 error page — switches immediately to the twin host
+/// (which model requests then follow too). Pre-connect failures (`Dns` /
+/// `ConnectionFailed`, e.g. flaky proxies) also retry with short backoff so a
+/// one-time authorization code or single-use refresh token is not lost before
+/// reaching the server; server-level errors (4xx, JSON 5xx) are never repeated.
 #[allow(clippy::result_large_err)] // ureq::Error, passed through as is
 fn send_with_retry(
     url: &str,
-    send: impl Fn(&str) -> Result<ureq::Response, ureq::Error>,
+    body: crate::providers::RequestBody<'_>,
+    build: impl Fn(&str) -> ureq::Request,
 ) -> Result<ureq::Response, ureq::Error> {
-    let unreached = |response: &Result<ureq::Response, ureq::Error>| {
+    const DELAYS: [Duration; 3] = [
+        Duration::from_millis(500),
+        Duration::from_millis(1_000),
+        Duration::from_millis(2_000),
+    ];
+    send_with_retry_twins(&crate::providers::gateway_twins(), url, body, &DELAYS, build)
+}
+
+#[allow(clippy::result_large_err)] // ureq::Error, passed through as is
+fn send_with_retry_twins(
+    twins: &llm_provider_kit::twins::Twins,
+    url: &str,
+    body: crate::providers::RequestBody<'_>,
+    delays: &[Duration],
+    build: impl Fn(&str) -> ureq::Request,
+) -> Result<ureq::Response, ureq::Error> {
+    let pre_connect = |response: &Result<ureq::Response, ureq::Error>| {
         matches!(response, Err(ureq::Error::Transport(t)) if matches!(
             t.kind(),
             ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed
         ))
     };
-    let twins = crate::providers::gateway_twins();
     let used = twins.route(url);
-    let mut delay = Duration::from_millis(500);
-    for _ in 0..3 {
-        let response = send(&used);
-        if !unreached(&response) {
-            return response;
-        }
-        thread::sleep(delay);
-        delay *= 2;
-    }
-    let response = send(&used);
-    if !unreached(&response) {
+    let mut response = crate::providers::dispatch_request(build(&used), body);
+    if !crate::providers::is_host_failure(&response) {
         return response;
     }
-    match twins.fail(url, &used) {
-        Some(twin) => send(&twin),
-        None => response,
+    if let Some(twin) = twins.fail(url, &used) {
+        response = crate::providers::dispatch_request(build(&twin), body);
+        if pre_connect(&response) {
+            for &delay in delays {
+                thread::sleep(delay);
+                response = crate::providers::dispatch_request(build(&twin), body);
+                if !pre_connect(&response) {
+                    return response;
+                }
+            }
+        }
+        return response;
     }
+    if pre_connect(&response) {
+        for &delay in delays {
+            thread::sleep(delay);
+            response = crate::providers::dispatch_request(build(&used), body);
+            if !pre_connect(&response) {
+                return response;
+            }
+        }
+    }
+    response
 }
 
 fn json_response(response: Result<ureq::Response, ureq::Error>) -> Result<Value, String> {
@@ -819,5 +846,69 @@ mod tests {
         let models = parse_models_response(&value);
         assert!(models[0].hidden);
         assert!(!models[1].hidden);
+    }
+
+    #[test]
+    fn send_with_retry_fails_over_on_io_timeout_and_cdn_error_page() {
+        use std::io::{Read, Write};
+
+        // Primary accepts TCP then stalls past read timeout -> ErrorKind::Io.
+        let slow_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap();
+        thread::spawn(move || {
+            if let Ok((_stream, _)) = slow_listener.accept() {
+                thread::sleep(Duration::from_millis(400));
+            }
+        });
+        let ok_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ok_addr = ok_listener.local_addr().unwrap();
+        thread::spawn(move || {
+            for stream in ok_listener.incoming().take(2) {
+                let Ok(mut stream) = stream else { continue };
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"ok":true}"#;
+                let _ = stream.write_all(
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes(),
+                );
+            }
+        });
+        let primary = format!("http://{slow_addr}");
+        let twin = format!("http://{ok_addr}");
+        let twins = llm_provider_kit::twins::Twins::new(&[(&primary, &twin)]);
+        let resp = send_with_retry_twins(
+            &twins,
+            &format!("{primary}/v1/models"),
+            crate::providers::RequestBody::Empty,
+            &[],
+            |u| ureq::get(u).timeout(Duration::from_millis(100)),
+        )
+        .unwrap();
+        assert_eq!(resp.status(), 200);
+
+        // CDN 502 HTML page fails over to twin immediately.
+        let cdn_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cdn_addr = cdn_listener.local_addr().unwrap();
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = cdn_listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let page = "<html>502 Bad Gateway</html>";
+                let _ = stream.write_all(
+                    format!("HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len()).as_bytes(),
+                );
+            }
+        });
+        let cdn = format!("http://{cdn_addr}");
+        let twins = llm_provider_kit::twins::Twins::new(&[(&cdn, &twin)]);
+        let resp = send_with_retry_twins(
+            &twins,
+            &format!("{cdn}/v1/models"),
+            crate::providers::RequestBody::Empty,
+            &[],
+            |u| ureq::get(u).timeout(Duration::from_secs(2)),
+        )
+        .unwrap();
+        assert_eq!(resp.status(), 200);
     }
 }

@@ -177,7 +177,7 @@ LynShen 网关按模型选协议，不看 `protocol`：Claude 走 Anthropic Mess
 - **Linux 上 shell 命令全部失败：** 安装 `bubblewrap`。Ubuntu 24.04 及以后版本还要允许非特权用户命名空间（`sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`，或为 bwrap 配置 AppArmor 规则），或者切到 `full-access`。
 - **macOS 拦截用浏览器下载的二进制：** 运行 `xattr -d com.apple.quarantine <文件>`。用 `curl` 下载不会被拦截。
 
-其他问题请到 [GitHub Issues](https://github.com/LynShen-Team/Aogiri-CLI/issues) 提交，附上 `lynshen --version` 的输出、系统和日志中相关的部分；不要粘贴 API Key 或访问令牌。桌面端用户也可以在「设置 → 通用 → 反馈问题」里提交。
+其他问题请到 [GitHub Issues](https://github.com/LynShen-Team/Aogiri-CLI/issues) 提交，附上 `lynshen --version` 的输出、系统和日志中相关的部分；不要粘贴 API Key 或访问令牌。桌面端用户也可以在「设置 → 通用 → 反馈问题」里提交。也可以在 [Discord](https://discord.gg/ubmaw9WBWn)、[QQ 群](https://qm.qq.com/q/MptONNJ1a8) 交流，或发邮件至 `support@lynshen.org`。
 
 ## 从源码构建
 
@@ -206,4 +206,4 @@ cargo test --workspace
 
 ## 许可证
 
-代码采用 [Apache License 2.0](LICENSE)，另见 [NOTICE](NOTICE)。`crates/llm-provider-kit` 包含来自 [oh-my-pi](https://github.com/can1357/oh-my-pi) 的代码和数据，使用 MIT 许可证，见[它的 NOTICE](https://github.com/HiCrislynn/llm-provider-kit/blob/main/NOTICE)。LynShen 名称和图标的商标权归 LynShen Innovations INC. 所有；第三方智能体及工具归各自所有者所有。
+代码采用 [Apache License 2.0](LICENSE)，另见 [NOTICE](NOTICE)。`crates/llm-provider-kit` 包含来自 [oh-my-pi](https://github.com/can1357/oh-my-pi) 的代码和数据，使用 MIT 许可证，见[它的 NOTICE](https://github.com/HiCrislynn/llm-provider-kit/blob/main/NOTICE)。LynShen 名称和图标的商标权归 Ombria Inc. 所有；第三方智能体及工具归各自所有者所有。LynShen 账号与服务条款见 [定价](https://www.lynshen.org/pricing)、[服务条款](https://www.lynshen.org/terms)、[隐私政策](https://www.lynshen.org/privacy) 与 [退款政策](https://www.lynshen.org/refund)。
