@@ -1250,7 +1250,10 @@ mod tests {
         let received = upstream.join().unwrap().to_ascii_lowercase();
         assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"), "{reply}");
         assert!(reply.ends_with("data: one\n\ndata: two\n\n"), "{reply}");
-        assert!(received.contains("x-lynshen-device: v1;hw=real-device;os=macos"), "{received}");
+        assert!(
+            received.contains("x-lynshen-device: v1;hw=real-device;os=macos"),
+            "{received}"
+        );
         assert!(!received.contains("forged"), "{received}");
         revoke(&key);
     }

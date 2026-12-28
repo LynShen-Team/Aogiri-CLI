@@ -602,7 +602,13 @@ fn send_with_retry(
         Duration::from_millis(1_000),
         Duration::from_millis(2_000),
     ];
-    send_with_retry_twins(&crate::providers::gateway_twins(), url, body, &DELAYS, build)
+    send_with_retry_twins(
+        &crate::providers::gateway_twins(),
+        url,
+        body,
+        &DELAYS,
+        build,
+    )
 }
 
 #[allow(clippy::result_large_err)] // ureq::Error, passed through as is

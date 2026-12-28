@@ -556,10 +556,7 @@ fn fetch_charges(turns: &[String]) -> Result<HashMap<String, Value>, String> {
         return Ok(out);
     }
     let (api, token) = lynshen_agent_core::lynshen_gateway_token()?;
-    let url = format!(
-        "{}/v1/oauth/agent-usage/charges",
-        api.trim_end_matches('/')
-    );
+    let url = format!("{}/v1/oauth/agent-usage/charges", api.trim_end_matches('/'));
     for batch in turns.chunks(2000) {
         let payload = json!({ "turn_ids": batch });
         let response: Value = lynshen_agent_core::send_gateway_request(

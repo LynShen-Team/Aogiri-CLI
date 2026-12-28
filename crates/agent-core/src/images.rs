@@ -1414,8 +1414,9 @@ mod tests {
         )
         .into_bytes()]);
         let ok_body = json!({ "data": [{ "b64_json": BASE64_STANDARD.encode(PNG) }] });
-        let (twin, twin_requests) =
-            serve(vec![json_response("200 OK", &ok_body.to_string()).into_bytes()]);
+        let (twin, twin_requests) = serve(vec![
+            json_response("200 OK", &ok_body.to_string()).into_bytes()
+        ]);
         let mut image_tools = tools(&primary);
         image_tools.twins = llm_provider_kit::twins::Twins::new(&[(&primary, &twin)]);
         let dir = test_dir("twin-failover");
