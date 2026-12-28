@@ -46,6 +46,13 @@ fn foreign_key(value: &Value) -> Option<String> {
                 return Some(key.clone());
             }
         }
+        if map.get("type").and_then(Value::as_str) == Some("reasoning") {
+            for key in ["duration", "source", "started_at", "status", "text"] {
+                if map.contains_key(key) {
+                    return Some(key.to_string());
+                }
+            }
+        }
     }
     None
 }
@@ -199,6 +206,7 @@ fn a_field_a_relay_added_to_an_item_is_not_sent_back() {
         .unwrap();
     assert_eq!(reasoning["encrypted_content"], "opaque");
     assert_eq!(reasoning["summary"][0]["text"], "look first");
+    assert!(reasoning.get("duration").is_none());
     let commentary = input
         .iter()
         .find(|item| item["role"] == "assistant")
