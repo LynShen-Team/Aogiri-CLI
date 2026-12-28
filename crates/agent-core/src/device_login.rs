@@ -225,16 +225,23 @@ pub fn logout(say: &mut dyn FnMut(&str)) -> Result<(), String> {
 
 /// Best effort (DA-5 revoke: only a fresh, unused key is deleted).
 fn revoke(web_url: &str, key: &str) {
-    let mut request = ureq::post(&format!(
+    let url = format!(
         "{}/api/desktop/oauth/revoke",
         web_url.trim().trim_end_matches('/')
-    ))
-    .timeout(REVOKE_TIMEOUT)
-    .set("Authorization", &format!("Bearer {key}"));
-    if let Some(device) = crate::device_id::header_value() {
-        request = request.set(crate::device_id::HEADER, device);
-    }
-    let _ = request.call();
+    );
+    let _ = crate::providers::send_gateway_request(
+        &url,
+        crate::providers::RequestBody::Empty,
+        |target| {
+            let mut request = ureq::post(target)
+                .timeout(REVOKE_TIMEOUT)
+                .set("Authorization", &format!("Bearer {key}"));
+            if let Some(device) = crate::device_id::header_value() {
+                request = request.set(crate::device_id::HEADER, device);
+            }
+            request
+        },
+    );
 }
 
 /// DA-4a: the installation id this computer's LynShen apps keep
@@ -256,13 +263,21 @@ struct Reply {
 }
 
 fn post(base: &str, path: &str, body: &Value, device: Option<&str>) -> Result<Reply, String> {
-    let mut request = ureq::post(&format!("{base}{path}"))
-        .timeout(REQUEST_TIMEOUT)
-        .set("Content-Type", "application/json");
-    if let Some(device) = device {
-        request = request.set(crate::device_id::HEADER, device);
-    }
-    match request.send_json(body.clone()) {
+    let url = format!("{base}{path}");
+    let response = crate::providers::send_gateway_request(
+        &url,
+        crate::providers::RequestBody::Json(body),
+        |target| {
+            let mut request = ureq::post(target)
+                .timeout(REQUEST_TIMEOUT)
+                .set("Content-Type", "application/json");
+            if let Some(device) = device {
+                request = request.set(crate::device_id::HEADER, device);
+            }
+            request
+        },
+    );
+    match response {
         Ok(response) => Ok(Reply {
             status: response.status(),
             body: response.into_json().unwrap_or(Value::Null),

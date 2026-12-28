@@ -414,11 +414,16 @@ impl Usage {
         if !turns.is_empty() {
             let (api, token) = lynshen_agent_core::lynshen_gateway_token()?;
             let url = format!("{}/v1/oauth/agent-usage", api.trim_end_matches('/'));
-            match ureq::post(&url)
-                .timeout(Duration::from_secs(30))
-                .set("Authorization", &format!("Bearer {token}"))
-                .send_json(json!({ "turns": turns }))
-            {
+            let payload = json!({ "turns": turns });
+            match lynshen_agent_core::send_gateway_request(
+                &url,
+                lynshen_agent_core::RequestBody::Json(&payload),
+                |target| {
+                    ureq::post(target)
+                        .timeout(Duration::from_secs(30))
+                        .set("Authorization", &format!("Bearer {token}"))
+                },
+            ) {
                 Ok(_) => {}
                 // The gateway refused these records for good: skip them.
                 Err(ureq::Error::Status(400, response)) => {
@@ -551,14 +556,18 @@ fn fetch_charges(turns: &[String]) -> Result<HashMap<String, Value>, String> {
         return Ok(out);
     }
     let (api, token) = lynshen_agent_core::lynshen_gateway_token()?;
+    let url = format!("{}/v1/oauth/agent-usage/charges", api.trim_end_matches('/'));
     for batch in turns.chunks(2000) {
-        let response: Value = ureq::post(&format!(
-            "{}/v1/oauth/agent-usage/charges",
-            api.trim_end_matches('/')
-        ))
-        .timeout(Duration::from_secs(15))
-        .set("Authorization", &format!("Bearer {token}"))
-        .send_json(json!({ "turn_ids": batch }))
+        let payload = json!({ "turn_ids": batch });
+        let response: Value = lynshen_agent_core::send_gateway_request(
+            &url,
+            lynshen_agent_core::RequestBody::Json(&payload),
+            |target| {
+                ureq::post(target)
+                    .timeout(Duration::from_secs(15))
+                    .set("Authorization", &format!("Bearer {token}"))
+            },
+        )
         .map_err(|e| e.to_string())?
         .into_json()
         .map_err(|e| e.to_string())?;

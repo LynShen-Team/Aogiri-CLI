@@ -2567,6 +2567,7 @@ impl ThreadGoalStatus {
     }
 }
 
+#[allow(clippy::try_from_instead_of_from_str)]
 impl TryFrom<&str> for ThreadGoalStatus {
     type Error = String;
 

@@ -68,6 +68,10 @@ pub use event::{
 };
 pub use hooks::HookStopper;
 pub use hunks::HunkView;
+pub use llm_provider_kit::twins::Twins;
+pub use providers::{
+    gateway_twins, is_host_failure, send_gateway_request, send_with_twins, RequestBody,
+};
 pub use session::{release_session_locks, SessionSummary};
 pub use session_provider::SessionProvider;
 pub use tokens::release_idle_tokenizers;

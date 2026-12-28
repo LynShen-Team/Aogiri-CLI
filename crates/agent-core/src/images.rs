@@ -43,6 +43,8 @@ pub struct ImageTools {
     headers: HashMap<String, Vec<(String, String)>>,
     /// The gateway's device header (`device_id`), on every request to it.
     gateway_headers: Vec<(String, String)>,
+    /// Twin hosts (`www ↔ api`) for failover on CDN timeouts and host errors.
+    twins: llm_provider_kit::twins::Twins,
     connect_timeout: Duration,
     read_timeout: Duration,
 }
@@ -92,6 +94,7 @@ impl ImageTools {
             model,
             headers: headers.clone(),
             gateway_headers: crate::device_id::gateway_headers(&config.provider),
+            twins: crate::providers::gateway_twins(),
             connect_timeout: Duration::from_secs(config.connect_timeout_seconds),
             read_timeout: Duration::from_secs(config.read_timeout_seconds).max(MIN_READ_TIMEOUT),
         })
@@ -108,6 +111,7 @@ impl ImageTools {
             model: "gpt-image-2".to_string(),
             headers: HashMap::new(),
             gateway_headers: Vec::new(),
+            twins: llm_provider_kit::twins::Twins::default(),
             connect_timeout: Duration::from_secs(1),
             read_timeout: Duration::from_secs(1),
         }
@@ -445,17 +449,18 @@ fn generate(
     } else {
         "edits"
     };
-    let mut call = agent
-        .post(&format!("{}/images/{endpoint}", tools.base_url))
-        .set("Authorization", &format!("Bearer {}", tools.api_key))
-        .set("Accept", "application/json");
-    for (name, value) in &tools.gateway_headers {
-        call = call.set(name, value);
+    // Image generation routinely takes 60–120 s and hits the CDN's 100 s read
+    // timeout on www.lynshen.org: prefer direct api.lynshen.org and fail over
+    // across www ↔ api on transport/timeout/CDN error pages.
+    let url = crate::providers::prefer_direct_gateway_url(&format!(
+        "{}/images/{endpoint}",
+        tools.base_url
+    ));
+    enum Payload {
+        Json(Value),
+        Multipart { content_type: String, body: Vec<u8> },
     }
-    for (name, value) in tools.headers.get(model).into_iter().flatten() {
-        call = call.set(name, value);
-    }
-    let response = if inputs.is_empty() {
+    let payload = if inputs.is_empty() {
         let mut body = json!({ "model": model, "prompt": request.prompt, "n": request.n });
         if let Some(size) = &request.size {
             body["size"] = json!(size);
@@ -463,7 +468,7 @@ fn generate(
         if let Some(format) = response_format {
             body["response_format"] = json!(format);
         }
-        call.send_json(body)
+        Payload::Json(body)
     } else {
         let mut fields = vec![
             ("model", model.to_string()),
@@ -478,12 +483,31 @@ fn generate(
         }
         let boundary = multipart_boundary();
         let body = multipart_body(&boundary, &fields, inputs);
-        call.set(
-            "Content-Type",
-            &format!("multipart/form-data; boundary={boundary}"),
-        )
-        .send_bytes(&body)
+        Payload::Multipart {
+            content_type: format!("multipart/form-data; boundary={boundary}"),
+            body,
+        }
     };
+    let request_body = match &payload {
+        Payload::Json(body) => crate::providers::RequestBody::Json(body),
+        Payload::Multipart { body, .. } => crate::providers::RequestBody::Bytes(body),
+    };
+    let response = crate::providers::send_with_twins(&tools.twins, &url, request_body, |target| {
+        let mut call = agent
+            .post(target)
+            .set("Authorization", &format!("Bearer {}", tools.api_key))
+            .set("Accept", "application/json");
+        for (name, value) in &tools.gateway_headers {
+            call = call.set(name, value);
+        }
+        for (name, value) in tools.headers.get(model).into_iter().flatten() {
+            call = call.set(name, value);
+        }
+        if let Payload::Multipart { content_type, .. } = &payload {
+            call = call.set("Content-Type", content_type);
+        }
+        call
+    });
     let body = read_limited(response.map_err(request_error)?, MAX_RESPONSE_BYTES)?;
     let value = serde_json::from_slice::<Value>(&body)
         .map_err(|error| format!("the image API returned an unreadable response: {error}"))?;
@@ -849,6 +873,7 @@ mod tests {
                 vec![("X-Monoize-Provider".to_string(), "p-7".to_string())],
             )]),
             gateway_headers: vec![("X-LynShen-Device".to_string(), "v1;hw=test".to_string())],
+            twins: llm_provider_kit::twins::Twins::default(),
             connect_timeout: Duration::from_secs(2),
             read_timeout: Duration::from_secs(5),
         }
@@ -1377,6 +1402,33 @@ mod tests {
             .contains("name=\"image[]\"; filename=\"b.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n"));
         assert!(request.windows(PNG.len()).any(|window| window == PNG));
         assert!(text.trim_end().ends_with(&format!("--{boundary}--")));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn generations_fail_over_to_twin_host_on_cdn_timeout_page() {
+        let cdn_524 = "<!DOCTYPE html><html><title>524 A Timeout Occurred</title></html>";
+        let (primary, _) = serve(vec![format!(
+            "HTTP/1.1 524 Origin Time-out\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{cdn_524}",
+            cdn_524.len()
+        )
+        .into_bytes()]);
+        let ok_body = json!({ "data": [{ "b64_json": BASE64_STANDARD.encode(PNG) }] });
+        let (twin, twin_requests) = serve(vec![
+            json_response("200 OK", &ok_body.to_string()).into_bytes()
+        ]);
+        let mut image_tools = tools(&primary);
+        image_tools.twins = llm_provider_kit::twins::Twins::new(&[(&primary, &twin)]);
+        let dir = test_dir("twin-failover");
+        let state = state_with(image_tools);
+
+        let result = run_tool(json!({ "prompt": "a fox", "path": "fox" }), &dir, &state);
+        assert_eq!(result["paths"], json!(["fox.png"]), "{result}");
+        assert_eq!(fs::read(dir.join("fox.png")).unwrap(), PNG);
+        let received = twin_requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        let head = String::from_utf8_lossy(&received).to_ascii_lowercase();
+        assert!(head.starts_with("post /images/generations "), "{head}");
+        assert!(head.contains("x-lynshen-device: v1;hw=test"));
         let _ = fs::remove_dir_all(dir);
     }
 }

@@ -175,7 +175,7 @@ Relay connections are end-to-end encrypted (Noise); the relay cannot read them. 
 - **Every shell command fails on Linux:** install `bubblewrap`. On Ubuntu 24.04 and later, also allow unprivileged user namespaces (`sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`, or an AppArmor profile for bwrap), or switch to `full-access`.
 - **macOS blocks a binary downloaded in a browser:** run `xattr -d com.apple.quarantine <file>`. A download with `curl` is not blocked.
 
-For other problems, open a [GitHub issue](https://github.com/LynShen-Team/Aogiri-CLI/issues) with the output of `lynshen --version`, your operating system, and the relevant part of the log. Do not paste API keys or access tokens. Desktop users can also use Settings → General → Report Issue.
+For other problems, open a [GitHub issue](https://github.com/LynShen-Team/Aogiri-CLI/issues) with the output of `lynshen --version`, your operating system, and the relevant part of the log. Do not paste API keys or access tokens. Desktop users can also use Settings → General → Report Issue. You can also reach us on [Discord](https://discord.gg/ubmaw9WBWn), the [QQ group](https://qm.qq.com/q/MptONNJ1a8), or at `support@lynshen.org`.
 
 ## Build from source
 
@@ -204,4 +204,4 @@ The full test suite on Linux needs `ripgrep`, `bubblewrap`, and unprivileged use
 
 ## License
 
-Code is licensed under the [Apache License 2.0](LICENSE); see also [NOTICE](NOTICE). `crates/llm-provider-kit` contains code and data from [oh-my-pi](https://github.com/can1357/oh-my-pi) under the MIT license; see [its NOTICE](https://github.com/HiCrislynn/llm-provider-kit/blob/main/NOTICE). The LynShen name and logo trademarks belong to LynShen Innovations INC. Third-party agents and tools belong to their respective owners.
+Code is licensed under the [Apache License 2.0](LICENSE); see also [NOTICE](NOTICE). `crates/llm-provider-kit` contains code and data from [oh-my-pi](https://github.com/can1357/oh-my-pi) under the MIT license; see [its NOTICE](https://github.com/HiCrislynn/llm-provider-kit/blob/main/NOTICE). The LynShen name and logo trademarks belong to Ombria Inc. Third-party agents and tools belong to their respective owners. LynShen account policies: [Pricing](https://www.lynshen.org/pricing), [Terms](https://www.lynshen.org/terms), [Privacy](https://www.lynshen.org/privacy), and [Refunds](https://www.lynshen.org/refund).
