@@ -472,7 +472,13 @@ impl AgentCore {
         });
         let subagent_manager = SubagentManager::new(config.agents.clone(), TeamShared::default());
         subagent_manager.set_config_path(config.path().to_path_buf());
-        let session = SessionStore::new();
+        let mut session = SessionStore::new();
+        if !config.model.is_empty() {
+            session.set_model(
+                Some(config.model.clone()),
+                Some(config.reasoning_effort.clone()),
+            );
+        }
         tool_state.set_session_id(session.session_id());
         // A fresh session id is unique, so this only fails on IO problems.
         let session_lock = SessionLock::acquire(&profile_dir()?, &cwd, session.session_id()).ok();
@@ -5431,6 +5437,7 @@ impl AgentCore {
         self.turn_figures = None;
         self.forget_provider_count();
         self.session = SessionStore::new();
+        self.stamp_session_model();
         self.tool_state.set_session_id(self.session.session_id());
         self.reset_team();
         let had_plan = !std::mem::take(&mut self.plan).is_empty();
@@ -6041,6 +6048,7 @@ impl AgentCore {
                 self.turn_figures = None;
                 self.forget_provider_count();
                 self.session = session;
+                self.restore_session_model();
                 self.tool_state.set_session_id(self.session.session_id());
                 // Release the previous session's lock only after the switch.
                 self.session_lock = Some(lock);
@@ -6499,12 +6507,40 @@ impl AgentCore {
             config.model = model.clone();
             config.reasoning_effort = effort.clone();
         }) {
-            Ok(()) => note
-                .map(AgentEvent::Info)
-                .into_iter()
-                .chain([self.model_status_event()])
-                .collect(),
+            Ok(()) => {
+                self.session
+                    .set_model(Some(model), Some(effort));
+                let save_events =
+                    if !self.session.branch().is_empty() || self.session.is_persisted() {
+                        self.save_session_event()
+                    } else {
+                        Vec::new()
+                    };
+                note.map(AgentEvent::Info)
+                    .into_iter()
+                    .chain([self.model_status_event()])
+                    .chain(save_events)
+                    .collect()
+            }
             Err(error) => vec![AgentEvent::Error(format!("failed to save config: {error}"))],
+        }
+    }
+
+    fn stamp_session_model(&mut self) {
+        if self.session_provider.is_none() && !self.config.model.is_empty() {
+            self.session.set_model(
+                Some(self.config.model.clone()),
+                Some(self.config.reasoning_effort.clone()),
+            );
+        }
+    }
+
+    fn restore_session_model(&mut self) {
+        if let Some((saved_model, resolved_effort)) =
+            restored_session_model(&self.session, &self.config)
+        {
+            self.config.model = saved_model;
+            self.config.reasoning_effort = resolved_effort;
         }
     }
 
@@ -8183,6 +8219,143 @@ mod model_config_tests {
         );
         assert!(model_effort("plain", "high", &[]).is_err());
     }
+
+    fn test_models_config(model: &str, effort: &str) -> Config {
+        let raw = json!({
+            "model": model,
+            "reasoning_effort": effort,
+            "models": [
+                {
+                    "name": "deepseek-v4.1-flash",
+                    "reasoning_efforts": ["low", "high", "max"]
+                },
+                {
+                    "name": "gpt-6.1-sol",
+                    "reasoning_efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]
+                }
+            ]
+        });
+        Config::from_value(
+            &raw.to_string(),
+            std::env::temp_dir().join("lynshen-ticket-109-config.json"),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn resumed_session_restores_its_own_model_and_effort_over_global_config() {
+        let root =
+            std::env::temp_dir().join(format!("lynshen-ticket-109-a-{}", std::process::id()));
+        let profile = root.join("profile");
+        let cwd = root.join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let mut session_a = SessionStore::new();
+        let id_a = session_a.session_id().to_string();
+        session_a.set_model(Some("gpt-6.1-sol".to_string()), Some("high".to_string()));
+        session_a.save_for_cwd(&profile, &cwd).unwrap();
+
+        // Global config was later changed by another session to DeepSeek + max.
+        let global = test_models_config("deepseek-v4.1-flash", "max");
+        let loaded = SessionStore::load_for_cwd(&profile, &cwd, &id_a).unwrap();
+        assert_eq!(
+            restored_session_model(&loaded, &global),
+            Some(("gpt-6.1-sol".to_string(), "high".to_string()))
+        );
+        // Global config itself is untouched.
+        assert_eq!(global.model, "deepseek-v4.1-flash");
+        assert_eq!(global.reasoning_effort, "max");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn resumed_session_without_explicit_switch_keeps_its_initial_model() {
+        let root =
+            std::env::temp_dir().join(format!("lynshen-ticket-109-b-{}", std::process::id()));
+        let profile = root.join("profile");
+        let cwd = root.join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        // Session B started on DeepSeek and never ran /model.
+        let mut session_b = SessionStore::new();
+        let id_b = session_b.session_id().to_string();
+        session_b.set_model(
+            Some("deepseek-v4.1-flash".to_string()),
+            Some("max".to_string()),
+        );
+        session_b.save_for_cwd(&profile, &cwd).unwrap();
+
+        // Global config was later changed by another session to GPT + high.
+        let global = test_models_config("gpt-6.1-sol", "high");
+        let loaded = SessionStore::load_for_cwd(&profile, &cwd, &id_b).unwrap();
+        assert_eq!(
+            restored_session_model(&loaded, &global),
+            Some(("deepseek-v4.1-flash".to_string(), "max".to_string()))
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn resumed_session_falls_back_when_saved_model_is_unavailable() {
+        let mut session = SessionStore::new();
+        session.set_model(Some("removed-model".to_string()), Some("high".to_string()));
+        let global = test_models_config("deepseek-v4.1-flash", "max");
+        assert_eq!(restored_session_model(&session, &global), None);
+    }
+
+    #[test]
+    fn resumed_legacy_session_recovers_model_from_last_turn_stats() {
+        let mut session = SessionStore::new();
+        session.append(crate::session::EntryKind::TurnStats(crate::TurnStats {
+            model: "gpt-6.1-sol".to_string(),
+            elapsed_ms: 100,
+            ttft_ms: None,
+            input_tokens: 10,
+            output_tokens: 5,
+            tools: 0,
+            cost: 0.0,
+        }));
+        let global = test_models_config("deepseek-v4.1-flash", "max");
+        assert_eq!(
+            restored_session_model(&session, &global),
+            Some(("gpt-6.1-sol".to_string(), "max".to_string()))
+        );
+    }
+}
+
+/// Resolves the `(model, reasoning_effort)` to restore in memory when resuming
+/// `session` under `config`. Returns `None` if the session has no recorded
+/// model or if the current provider's model list does not offer it.
+fn restored_session_model(session: &SessionStore, config: &Config) -> Option<(String, String)> {
+    let saved_model = session
+        .model()
+        .or_else(|| session.last_turn_model())
+        .map(str::to_string)?;
+    let usable = config.models.is_empty()
+        || config.models.iter().any(|entry| entry.name == saved_model);
+    if !usable {
+        return None;
+    }
+    let efforts = config
+        .models
+        .iter()
+        .find(|entry| entry.name == saved_model)
+        .map(|entry| entry.reasoning_efforts.clone())
+        .unwrap_or_else(|| config.current_model_config().reasoning_efforts);
+    let wanted_effort = session
+        .reasoning_effort()
+        .unwrap_or(&config.reasoning_effort)
+        .to_string();
+    let resolved_effort = model_effort(&saved_model, &wanted_effort, &efforts)
+        .map(|(effort, _)| effort)
+        .unwrap_or_else(|_| {
+            crate::config::default_effort(&efforts)
+                .unwrap_or("medium")
+                .to_string()
+        });
+    Some((saved_model, resolved_effort))
 }
 
 #[cfg(test)]

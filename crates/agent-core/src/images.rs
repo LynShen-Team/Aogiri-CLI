@@ -257,16 +257,16 @@ pub fn definition() -> Value {
     json!({
         "type": "function",
         "name": TOOL_NAME,
-        "description": "Generate an image from a prompt, or edit workspace images, and save it in the workspace. Returns the saved paths. Takes one to two minutes.",
+        "description": "Generate or edit workspace images, returning saved paths. Takes 1-2 min.",
         "parameters": {
             "type": "object",
             "properties": {
-                "prompt": { "type": "string", "description": "What to draw, or how to change the input images." },
-                "images": { "type": "array", "items": { "type": "string" }, "description": "Workspace images to edit or combine." },
-                "path": { "type": "string", "description": "File or directory to save to, default images/. Never overwrites." },
-                "size": { "type": "string", "description": "e.g. 1024x1024, 1536x1024, 1024x1536, auto." },
-                "quality": { "type": "string", "enum": ["low", "medium", "high", "auto"], "description": "Image quality tier (optional)." },
-                "n": { "type": "integer", "description": "1-4, default 1." },
+                "prompt": { "type": "string", "description": "What to draw or change." },
+                "images": { "type": "array", "items": { "type": "string" }, "description": "Input images." },
+                "path": { "type": "string", "description": "Save path, default images/. Never overwrites." },
+                "size": { "type": "string", "description": "WIDTHxHEIGHT or auto." },
+                "quality": { "type": "string", "enum": ["low", "medium", "high", "auto"] },
+                "n": { "type": "integer", "description": "1-4." },
                 "model": { "type": "string" }
             },
             "required": ["prompt"]
