@@ -6508,8 +6508,7 @@ impl AgentCore {
             config.reasoning_effort = effort.clone();
         }) {
             Ok(()) => {
-                self.session
-                    .set_model(Some(model), Some(effort));
+                self.session.set_model(Some(model), Some(effort));
                 let save_events =
                     if !self.session.branch().is_empty() || self.session.is_persisted() {
                         self.save_session_event()
@@ -8333,8 +8332,8 @@ fn restored_session_model(session: &SessionStore, config: &Config) -> Option<(St
         .model()
         .or_else(|| session.last_turn_model())
         .map(str::to_string)?;
-    let usable = config.models.is_empty()
-        || config.models.iter().any(|entry| entry.name == saved_model);
+    let usable =
+        config.models.is_empty() || config.models.iter().any(|entry| entry.name == saved_model);
     if !usable {
         return None;
     }

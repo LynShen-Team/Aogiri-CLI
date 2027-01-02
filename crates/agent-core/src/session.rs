@@ -433,10 +433,15 @@ impl SessionStore {
     /// The model recorded on the latest turn stats entry of the active branch,
     /// used to recover legacy sessions saved before per-session model state.
     pub fn last_turn_model(&self) -> Option<&str> {
-        self.branch().into_iter().rev().find_map(|entry| match &entry.kind {
-            EntryKind::TurnStats(stats) if !stats.model.is_empty() => Some(stats.model.as_str()),
-            _ => None,
-        })
+        self.branch()
+            .into_iter()
+            .rev()
+            .find_map(|entry| match &entry.kind {
+                EntryKind::TurnStats(stats) if !stats.model.is_empty() => {
+                    Some(stats.model.as_str())
+                }
+                _ => None,
+            })
     }
 
     pub fn goal(&self) -> Option<&ThreadGoal> {
@@ -1697,10 +1702,7 @@ impl SessionStore {
         }
         // A state saved before per-session model persistence has none: keep the current values.
         if let Some(model) = value.get("model") {
-            self.model = model
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
+            self.model = model.as_str().filter(|s| !s.is_empty()).map(str::to_string);
         }
         if let Some(effort) = value.get("reasoning_effort") {
             self.reasoning_effort = effort

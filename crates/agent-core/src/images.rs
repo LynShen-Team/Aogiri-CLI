@@ -135,7 +135,9 @@ const IMAGE_MODEL_MARKERS: [&str; 8] = [
 
 fn is_image_model_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    IMAGE_MODEL_MARKERS.iter().any(|marker| lower.contains(marker))
+    IMAGE_MODEL_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
 }
 
 fn parse_model_version(name: &str) -> Vec<u32> {
@@ -152,7 +154,11 @@ fn parse_model_version(name: &str) -> Vec<u32> {
                 if let Ok(num) = name[start..i].parse::<u32>() {
                     parts.push(num);
                 }
-                if i < bytes.len() && bytes[i] == b'.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+                if i < bytes.len()
+                    && bytes[i] == b'.'
+                    && i + 1 < bytes.len()
+                    && bytes[i + 1].is_ascii_digit()
+                {
                     i += 1;
                 } else {
                     break;
@@ -1206,7 +1212,12 @@ mod tests {
             "seedream-4"
         );
         // Gateways serve /images/* even when chatting with an Anthropic model.
-        let mut gateway_claude = config("monoize", "anthropic", "claude-opus-5-5", &["claude-opus-5-5", "seedream-5.0-pro"]);
+        let mut gateway_claude = config(
+            "monoize",
+            "anthropic",
+            "claude-opus-5-5",
+            &["claude-opus-5-5", "seedream-5.0-pro"],
+        );
         gateway_claude.image_model = "seedream-5.0-pro".to_string();
         let gw_tools = ImageTools::from_config(&gateway_claude, key(), &headers).unwrap();
         assert!(gw_tools.is_gateway);
