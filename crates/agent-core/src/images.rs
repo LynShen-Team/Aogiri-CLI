@@ -45,6 +45,8 @@ pub struct ImageTools {
     gateway_headers: Vec<(String, String)>,
     /// Twin hosts (`www ↔ api`) for failover on CDN timeouts and host errors.
     twins: llm_provider_kit::twins::Twins,
+    /// True when the configured provider is a LynShen gateway (`monoize` / `lynshen`).
+    is_gateway: bool,
     connect_timeout: Duration,
     read_timeout: Duration,
 }
@@ -95,6 +97,7 @@ impl ImageTools {
             headers: headers.clone(),
             gateway_headers: crate::device_id::gateway_headers(&config.provider),
             twins: crate::providers::gateway_twins(),
+            is_gateway: crate::providers::is_gateway(&config.provider),
             connect_timeout: Duration::from_secs(config.connect_timeout_seconds),
             read_timeout: Duration::from_secs(config.read_timeout_seconds).max(MIN_READ_TIMEOUT),
         })
@@ -112,14 +115,91 @@ impl ImageTools {
             headers: HashMap::new(),
             gateway_headers: Vec::new(),
             twins: llm_provider_kit::twins::Twins::default(),
+            is_gateway: true,
             connect_timeout: Duration::from_secs(1),
             read_timeout: Duration::from_secs(1),
         }
     }
 }
 
+const IMAGE_MODEL_MARKERS: [&str; 8] = [
+    "image",
+    "imagen",
+    "dall-e",
+    "seedream",
+    "cogview",
+    "imagine",
+    "midjourney",
+    "flux",
+];
+
+fn is_image_model_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    IMAGE_MODEL_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
+fn parse_model_version(name: &str) -> Vec<u32> {
+    let bytes = name.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let mut parts = Vec::new();
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if let Ok(num) = name[start..i].parse::<u32>() {
+                    parts.push(num);
+                }
+                if i < bytes.len()
+                    && bytes[i] == b'.'
+                    && i + 1 < bytes.len()
+                    && bytes[i + 1].is_ascii_digit()
+                {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if !parts.is_empty() {
+                return parts;
+            }
+        }
+        i += 1;
+    }
+    Vec::new()
+}
+
+fn cmp_image_model_newest_first(a: &str, b: &str) -> std::cmp::Ordering {
+    let va = parse_model_version(a);
+    let vb = parse_model_version(b);
+    let len = va.len().max(vb.len());
+    for idx in 0..len {
+        let da = va.get(idx).copied().unwrap_or(0);
+        let db = vb.get(idx).copied().unwrap_or(0);
+        match db.cmp(&da) {
+            std::cmp::Ordering::Equal => continue,
+            ord => return ord,
+        }
+    }
+    let la = a.to_ascii_lowercase();
+    let lb = b.to_ascii_lowercase();
+    let gpt_a = !la.contains("gpt-image");
+    let gpt_b = !lb.contains("gpt-image");
+    let flare_a = !la.contains("flare");
+    let flare_b = !lb.contains("flare");
+    gpt_a
+        .cmp(&gpt_b)
+        .then_with(|| flare_a.cmp(&flare_b))
+        .then_with(|| la.cmp(&lb))
+}
+
 /// The image model: the call's `model`, else `image_model` from config.json,
-/// else the first configured model whose name contains "image".
+/// else the newest configured image-capable model (version descending, preferring
+/// `gpt-image` and `flare` on tie).
 pub(crate) fn resolve_model<'a>(
     requested: Option<&str>,
     image_model: &str,
@@ -132,13 +212,15 @@ pub(crate) fn resolve_model<'a>(
         .find(|name| !name.is_empty())
         .map(str::to_string)
         .or_else(|| {
-            models
+            let mut candidates: Vec<&str> = models
                 .into_iter()
-                .find(|name| name.to_ascii_lowercase().contains("image"))
-                .map(str::to_string)
+                .filter(|name| is_image_model_name(name))
+                .collect();
+            candidates.sort_by(|a, b| cmp_image_model_newest_first(a, b));
+            candidates.into_iter().next().map(str::to_string)
         })
         .ok_or_else(|| {
-            "no image model: set image_model in config.json (for example \"gpt-image-2\")"
+            "no image model: set image_model in config.json (for example \"gpt-image-2.6-flare\")"
                 .to_string()
         })
 }
@@ -146,15 +228,17 @@ pub(crate) fn resolve_model<'a>(
 /// Only OpenAI-style endpoints (the Responses or Chat Completions dialects)
 /// serve `/images/*` with Bearer auth: the ChatGPT (Codex) backend has no
 /// images endpoint, Azure routes and authenticates differently, Anthropic has
-/// none. A catalog provider speaks what the catalog says for the image model,
-/// else for its own models; a gateway (LynShen, Monoize, a custom base URL)
-/// goes by the configured protocol and the image model's name.
+/// none. LynShen gateways (`monoize`, `lynshen`) always serve `/v1/images/*`
+/// regardless of the active chat model's dialect.
 fn check_endpoint(config: &Config, image_model: &str) -> Result<(), String> {
     if config.base_url.trim().is_empty() {
         return Err(format!("provider {} has no base_url", config.provider));
     }
-    let catalog = llm_provider_kit::omp::catalog();
     let provider = config.provider.as_str();
+    if crate::providers::is_gateway(provider) {
+        return Ok(());
+    }
+    let catalog = llm_provider_kit::omp::catalog();
     let dialect = catalog
         .protocol_for(provider, image_model)
         .or_else(|| catalog.protocol_for(provider, &config.model))
@@ -179,15 +263,16 @@ pub fn definition() -> Value {
     json!({
         "type": "function",
         "name": TOOL_NAME,
-        "description": "Generate an image from a prompt, or edit workspace images, and save it in the workspace. Returns the saved paths. Takes one to two minutes.",
+        "description": "Generate or edit workspace images, returning saved paths. Takes 1-2 min.",
         "parameters": {
             "type": "object",
             "properties": {
-                "prompt": { "type": "string", "description": "What to draw, or how to change the input images." },
-                "images": { "type": "array", "items": { "type": "string" }, "description": "Workspace images to edit or combine." },
-                "path": { "type": "string", "description": "File or directory to save to, default images/. Never overwrites." },
-                "size": { "type": "string", "description": "e.g. 1024x1024, 1536x1024, 1024x1536, auto." },
-                "n": { "type": "integer", "description": "1-4, default 1." },
+                "prompt": { "type": "string", "description": "What to draw or change." },
+                "images": { "type": "array", "items": { "type": "string" }, "description": "Input images." },
+                "path": { "type": "string", "description": "Save path, default images/. Never overwrites." },
+                "size": { "type": "string", "description": "WIDTHxHEIGHT or auto." },
+                "quality": { "type": "string", "enum": ["low", "medium", "high", "auto"] },
+                "n": { "type": "integer", "description": "1-4." },
                 "model": { "type": "string" }
             },
             "required": ["prompt"]
@@ -200,6 +285,7 @@ struct ImageRequest {
     prompt: String,
     model: Option<String>,
     size: Option<String>,
+    quality: Option<String>,
     n: u64,
     path: Option<String>,
     images: Vec<String>,
@@ -230,6 +316,14 @@ fn parse_args(args: &Value) -> Result<ImageRequest, String> {
             ));
         }
     }
+    let quality = text("quality")?.map(|q| q.to_ascii_lowercase());
+    if let Some(quality) = &quality {
+        if !matches!(quality.as_str(), "low" | "medium" | "high" | "auto") {
+            return Err(format!(
+                "quality must be low, medium, high, or auto, got \"{quality}\""
+            ));
+        }
+    }
     let n = crate::tools::optional_u64(args, "n")?.unwrap_or(1);
     if !(1..=MAX_IMAGES).contains(&n) {
         return Err(format!("n must be an integer from 1 to {MAX_IMAGES}"));
@@ -255,6 +349,7 @@ fn parse_args(args: &Value) -> Result<ImageRequest, String> {
         prompt,
         model: text("model")?,
         size,
+        quality,
         n,
         path: text("path")?,
         images,
@@ -319,6 +414,15 @@ fn run_inner(
         "paths": paths.iter().map(|path| crate::tools::diff_label(cwd, path)).collect::<Vec<_>>(),
         "model": model,
     });
+    if let Some(size) = &request.size {
+        result["size"] = json!(size);
+    }
+    if let Some(quality) = &request.quality {
+        result["quality"] = json!(quality);
+    }
+    if tools.is_gateway {
+        result["integration"] = json!("lynshen-imagegen");
+    }
     if let Some(revised) = generated.revised_prompt {
         result["revised_prompt"] = json!(revised);
     }
@@ -465,6 +569,9 @@ fn generate(
         if let Some(size) = &request.size {
             body["size"] = json!(size);
         }
+        if let Some(quality) = &request.quality {
+            body["quality"] = json!(quality);
+        }
         if let Some(format) = response_format {
             body["response_format"] = json!(format);
         }
@@ -477,6 +584,9 @@ fn generate(
         ];
         if let Some(size) = &request.size {
             fields.push(("size", size.clone()));
+        }
+        if let Some(quality) = &request.quality {
+            fields.push(("quality", quality.clone()));
         }
         if let Some(format) = response_format {
             fields.push(("response_format", format.to_string()));
@@ -874,6 +984,7 @@ mod tests {
             )]),
             gateway_headers: vec![("X-LynShen-Device".to_string(), "v1;hw=test".to_string())],
             twins: llm_provider_kit::twins::Twins::default(),
+            is_gateway: true,
             connect_timeout: Duration::from_secs(2),
             read_timeout: Duration::from_secs(5),
         }
@@ -968,21 +1079,24 @@ mod tests {
                 prompt: "a red fox".to_string(),
                 model: None,
                 size: None,
+                quality: None,
                 n: 1,
                 path: None,
                 images: Vec::new(),
             }
         );
         let request = parse_args(&json!({
-            "prompt": "fox", "model": "gpt-image-2", "size": "1536x1024", "n": 3.0,
+            "prompt": "fox", "model": "gpt-image-2", "size": "1536x1024", "quality": "high", "n": 3.0,
             "path": "art/fox.png", "images": ["a.png", " b.jpg "]
         }))
         .unwrap();
         assert_eq!(request.model.as_deref(), Some("gpt-image-2"));
         assert_eq!(request.size.as_deref(), Some("1536x1024"));
+        assert_eq!(request.quality.as_deref(), Some("high"));
         assert_eq!(request.n, 3);
         assert_eq!(request.path.as_deref(), Some("art/fox.png"));
         assert_eq!(request.images, ["a.png", "b.jpg"]);
+        assert!(parse_args(&json!({ "prompt": "x", "quality": "ultra" })).is_err());
         assert_eq!(
             parse_args(&json!({ "prompt": "x", "size": "auto" }))
                 .unwrap()
@@ -1025,6 +1139,25 @@ mod tests {
             "gpt-image-1"
         );
         assert_eq!(resolve_model(None, "", models).unwrap(), "gpt-image-2");
+        assert_eq!(
+            resolve_model(
+                None,
+                "",
+                [
+                    "gpt-image-2",
+                    "gpt-image-2.5-sunburst",
+                    "gpt-image-2.5-flare",
+                    "gpt-image-2.6-sunburst",
+                    "gpt-image-2.6-flare"
+                ]
+            )
+            .unwrap(),
+            "gpt-image-2.6-flare"
+        );
+        assert_eq!(
+            resolve_model(None, "", ["gpt-image-2.6-flare", "seedream-5.0-pro"]).unwrap(),
+            "seedream-5.0-pro"
+        );
         assert_eq!(
             resolve_model(None, "", ["GPT-IMAGE-1.5"]).unwrap(),
             "GPT-IMAGE-1.5"
@@ -1078,6 +1211,17 @@ mod tests {
                 .model,
             "seedream-4"
         );
+        // Gateways serve /images/* even when chatting with an Anthropic model.
+        let mut gateway_claude = config(
+            "monoize",
+            "anthropic",
+            "claude-opus-5-5",
+            &["claude-opus-5-5", "seedream-5.0-pro"],
+        );
+        gateway_claude.image_model = "seedream-5.0-pro".to_string();
+        let gw_tools = ImageTools::from_config(&gateway_claude, key(), &headers).unwrap();
+        assert!(gw_tools.is_gateway);
+        assert_eq!(gw_tools.model, "seedream-5.0-pro");
 
         for protocol in ["anthropic", "codex", "azure"] {
             let mut blocked = config("custom", protocol, "gpt-5.5", &["gpt-image-2"]);
@@ -1185,6 +1329,8 @@ mod tests {
             json!({
                 "paths": ["art/fox-2.png", "art/fox-3.png"],
                 "model": "gpt-image-2",
+                "size": "1024x1024",
+                "integration": "lynshen-imagegen",
                 "revised_prompt": "a red fox in snow"
             })
         );

@@ -218,6 +218,8 @@ pub struct SessionStore {
     created_at: u64,
     updated_at: u64,
     persisted_entries: usize,
+    /// Whether this session has been saved to or loaded from a journal.
+    persisted: bool,
     needs_snapshot: bool,
     goal: Option<ThreadGoal>,
     resume_summary: Option<String>,
@@ -231,6 +233,12 @@ pub struct SessionStore {
     /// The reply style this conversation chose (`set_style`); None follows
     /// config.json's `reply_style`.
     style: Option<String>,
+    /// The model this conversation runs on; None for sessions saved before
+    /// per-session model persistence.
+    model: Option<String>,
+    /// The reasoning effort this conversation runs on; None if unset or
+    /// saved before per-session model persistence.
+    reasoning_effort: Option<String>,
     /// The system prompt, fixed when the first turn starts.
     prompt: Option<SessionPrompt>,
     /// `prompt` is not in the journal yet.
@@ -398,6 +406,42 @@ impl SessionStore {
     /// Not a conversation change, so `updated_at` stays.
     pub fn set_style(&mut self, style: Option<String>) {
         self.style = style;
+    }
+
+    /// The model this conversation runs on, if recorded.
+    pub fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+
+    /// The reasoning effort this conversation runs on, if recorded.
+    pub fn reasoning_effort(&self) -> Option<&str> {
+        self.reasoning_effort.as_deref()
+    }
+
+    /// Records the conversation's model and reasoning effort; written with
+    /// the next save. Not a conversation change, so `updated_at` stays.
+    pub fn set_model(&mut self, model: Option<String>, reasoning_effort: Option<String>) {
+        self.model = model.filter(|value| !value.is_empty());
+        self.reasoning_effort = reasoning_effort.filter(|value| !value.is_empty());
+    }
+
+    /// Whether this session has already been saved to or loaded from a journal.
+    pub fn is_persisted(&self) -> bool {
+        self.persisted
+    }
+
+    /// The model recorded on the latest turn stats entry of the active branch,
+    /// used to recover legacy sessions saved before per-session model state.
+    pub fn last_turn_model(&self) -> Option<&str> {
+        self.branch()
+            .into_iter()
+            .rev()
+            .find_map(|entry| match &entry.kind {
+                EntryKind::TurnStats(stats) if !stats.model.is_empty() => {
+                    Some(stats.model.as_str())
+                }
+                _ => None,
+            })
     }
 
     pub fn goal(&self) -> Option<&ThreadGoal> {
@@ -737,6 +781,8 @@ impl SessionStore {
             next_id: self.next_id,
             needs_snapshot: true,
             style: self.style.clone(),
+            model: self.model.clone(),
+            reasoning_effort: self.reasoning_effort.clone(),
             prompt: self.prompt.clone(),
             ..SessionStore::new()
         };
@@ -1296,6 +1342,7 @@ impl SessionStore {
         )?;
         journal.sync_all()?;
         self.persisted_entries = self.entries.len();
+        self.persisted = true;
         self.needs_snapshot = false;
         self.prompt_unsaved = false;
 
@@ -1447,7 +1494,9 @@ impl SessionStore {
             "goal": self.goal.as_ref().map(goal_to_json),
             "team": self.team,
             "plan": plan_to_json(&self.plan),
-            "style": self.style
+            "style": self.style,
+            "model": self.model,
+            "reasoning_effort": self.reasoning_effort
         })
     }
 
@@ -1532,6 +1581,7 @@ impl SessionStore {
             created_at: value.get("created_at").and_then(Value::as_u64).unwrap_or(0),
             updated_at: value.get("updated_at").and_then(Value::as_u64).unwrap_or(0),
             persisted_entries: 0,
+            persisted: false,
             needs_snapshot: true,
             goal: value.get("goal").and_then(goal_from_json),
             resume_summary: value
@@ -1550,6 +1600,16 @@ impl SessionStore {
             style: value
                 .get("style")
                 .and_then(Value::as_str)
+                .map(str::to_string),
+            model: value
+                .get("model")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            reasoning_effort: value
+                .get("reasoning_effort")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
                 .map(str::to_string),
             prompt: value.get("prompt").and_then(SessionPrompt::from_json),
             prompt_unsaved: false,
@@ -1598,6 +1658,7 @@ impl SessionStore {
             }
         }
         store.persisted_entries = store.entries.len();
+        store.persisted = true;
         store.needs_snapshot = false;
         Ok(store)
     }
@@ -1638,6 +1699,16 @@ impl SessionStore {
         // A state saved before styles has none: the choice stays as it was.
         if let Some(style) = value.get("style") {
             self.style = style.as_str().map(str::to_string);
+        }
+        // A state saved before per-session model persistence has none: keep the current values.
+        if let Some(model) = value.get("model") {
+            self.model = model.as_str().filter(|s| !s.is_empty()).map(str::to_string);
+        }
+        if let Some(effort) = value.get("reasoning_effort") {
+            self.reasoning_effort = effort
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
         }
         self.resume_summary = value
             .get("resume_summary")
@@ -3643,6 +3714,109 @@ mod tests {
         older.apply_state_json(&state);
         assert_eq!(older.style(), Some("formal"));
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_chosen_model_and_effort_are_saved_and_reload() {
+        let root = test_dir("session-model");
+        let profile = root.join("profile");
+        let cwd = root.join("repo");
+        fs::create_dir_all(&cwd).unwrap();
+        let mut session = SessionStore::new();
+        let session_id = session.session_id().to_string();
+        assert!(!session.is_persisted());
+        session.append(EntryKind::User {
+            content: "hello".to_string(),
+        });
+        session.save_for_cwd(&profile, &cwd).unwrap();
+        assert!(session.is_persisted());
+        let updated_at = session.updated_at();
+        session.set_model(Some("gpt-6.1-sol".to_string()), Some("high".to_string()));
+        assert_eq!(session.updated_at(), updated_at);
+        session.save_for_cwd(&profile, &cwd).unwrap();
+        let loaded = SessionStore::load_for_cwd(&profile, &cwd, &session_id).unwrap();
+        assert!(loaded.is_persisted());
+        assert_eq!(loaded.model(), Some("gpt-6.1-sol"));
+        assert_eq!(loaded.reasoning_effort(), Some("high"));
+        assert_eq!(loaded.updated_at(), updated_at);
+        assert_eq!(
+            SessionStore::from_json(&session.to_json()).unwrap().model(),
+            Some("gpt-6.1-sol")
+        );
+        assert_eq!(
+            SessionStore::from_json(&session.to_json())
+                .unwrap()
+                .reasoning_effort(),
+            Some("high")
+        );
+        // Empty strings normalize to None.
+        session.set_model(Some(String::new()), Some(String::new()));
+        assert_eq!(session.model(), None);
+        assert_eq!(session.reasoning_effort(), None);
+        // A state record written before model persistence leaves the values alone.
+        let mut older = SessionStore::from_json(&session.to_json()).unwrap();
+        older.set_model(
+            Some("deepseek-v4.1-flash".to_string()),
+            Some("max".to_string()),
+        );
+        let mut state = session.state_json();
+        state.as_object_mut().unwrap().remove("model");
+        state.as_object_mut().unwrap().remove("reasoning_effort");
+        older.apply_state_json(&state);
+        assert_eq!(older.model(), Some("deepseek-v4.1-flash"));
+        assert_eq!(older.reasoning_effort(), Some("max"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_fork_keeps_the_sessions_model_and_effort() {
+        let mut session = SessionStore::new();
+        session.set_model(Some("gpt-6.1-sol".to_string()), Some("xhigh".to_string()));
+        session.append(EntryKind::User {
+            content: "one".to_string(),
+        });
+        let fork = session.forked(None);
+        assert_eq!(fork.model(), Some("gpt-6.1-sol"));
+        assert_eq!(fork.reasoning_effort(), Some("xhigh"));
+    }
+
+    #[test]
+    fn last_turn_model_recovers_legacy_session_model() {
+        let mut session = SessionStore::new();
+        assert_eq!(session.last_turn_model(), None);
+        session.append(EntryKind::User {
+            content: "hi".to_string(),
+        });
+        session.append(EntryKind::TurnStats(TurnStats {
+            model: "deepseek-v4.1-flash".to_string(),
+            elapsed_ms: 100,
+            ttft_ms: None,
+            input_tokens: 10,
+            output_tokens: 5,
+            tools: 0,
+            cost: 0.0,
+        }));
+        session.append(EntryKind::TurnStats(TurnStats {
+            model: "gpt-6.1-sol".to_string(),
+            elapsed_ms: 200,
+            ttft_ms: None,
+            input_tokens: 20,
+            output_tokens: 10,
+            tools: 0,
+            cost: 0.0,
+        }));
+        assert_eq!(session.last_turn_model(), Some("gpt-6.1-sol"));
+        // Empty model on latest stats skips back to the last non-empty one.
+        session.append(EntryKind::TurnStats(TurnStats {
+            model: String::new(),
+            elapsed_ms: 50,
+            ttft_ms: None,
+            input_tokens: 0,
+            output_tokens: 0,
+            tools: 0,
+            cost: 0.0,
+        }));
+        assert_eq!(session.last_turn_model(), Some("gpt-6.1-sol"));
     }
 
     fn call(
